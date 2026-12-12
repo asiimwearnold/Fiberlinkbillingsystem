@@ -4,6 +4,13 @@ export class ApiError extends Error {
     public readonly code: string,
     message: string,
     public readonly details?: unknown,
+    public readonly context?: {
+      method: string;
+      url: string;
+      responseBody?: string;
+      requestId?: string;
+      cause?: string;
+    },
   ) {
     super(message);
   }
@@ -27,8 +34,12 @@ export function createApi(opts: ApiOptions) {
     let res: Response;
     try {
       res = await (opts.fetchImpl ?? fetch)(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-    } catch {
-      throw new ApiError(0, 'network', 'Could not reach the server. Check your connection and try again.');
+    } catch (cause) {
+      throw new ApiError(0, 'network', 'Could not reach the server. Check your connection and try again.', undefined, {
+        method,
+        url,
+        cause: cause instanceof Error ? cause.message : String(cause),
+      });
     }
     const text = await res.text();
     let json: any = null;
@@ -40,7 +51,22 @@ export function createApi(opts: ApiOptions) {
     if (!res.ok) {
       if (res.status === 401 && token) opts.onUnauthorized?.();
       const e = json?.error;
-      throw new ApiError(res.status, e?.code ?? 'error', e?.message ?? `Something went wrong (${res.status})`, e?.details);
+      const requestId = res.headers.get('x-nf-request-id') ?? undefined;
+      const responseBody = json === null && text
+        ? `${text.slice(0, 2_000)}${text.length > 2_000 ? ' [truncated]' : ''}`
+        : undefined;
+      throw new ApiError(
+        res.status,
+        e?.code ?? 'error',
+        e?.message ?? `Something went wrong (${res.status})`,
+        e?.details,
+        {
+          method,
+          url,
+          ...(responseBody ? { responseBody } : {}),
+          ...(requestId ? { requestId } : {}),
+        },
+      );
     }
     return json as T;
   }

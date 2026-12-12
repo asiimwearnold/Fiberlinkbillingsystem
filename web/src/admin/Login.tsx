@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { errorMessage } from '../shared/api';
+import { ApiError, errorMessage } from '../shared/api';
 import { Button, TextField } from '../shared/ui';
 import { useAuth } from './auth';
 
@@ -18,6 +18,20 @@ export function Login() {
     try {
       await signIn(tenant.trim().toLowerCase(), email.trim(), password);
     } catch (err) {
+      if (err instanceof ApiError) {
+        console.error('[sign-in] API request failed', {
+          method: err.context?.method ?? 'POST',
+          url: err.context?.url ?? '/v1/auth/login',
+          status: err.status,
+          code: err.code,
+          message: err.message,
+          ...(err.context?.responseBody ? { responseBody: err.context.responseBody } : {}),
+          ...(err.context?.requestId ? { requestId: err.context.requestId } : {}),
+          ...(err.context?.cause ? { cause: err.context.cause } : {}),
+        });
+      } else {
+        console.error('[sign-in] Unexpected error', err);
+      }
       setError(errorMessage(err));
       setBusy(false);
     }
