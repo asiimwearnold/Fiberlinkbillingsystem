@@ -40,6 +40,9 @@ export function Login() {
   return (
     <div className="center-page">
       <form className="login-card" onSubmit={submit}>
+        <a className="login-back-link" href="/">
+          ← Back to welcome page
+        </a>
         <h1>WiFi billing</h1>
         <p className="muted">Sign in to your dashboard</p>
         {notice ? <div className="note note-warn">{notice}</div> : null}

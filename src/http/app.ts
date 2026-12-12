@@ -119,7 +119,7 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
       if (!pages.has(file)) pages.set(file, await readFile(join(webRoot, file), 'utf8'));
       return reply.header('cache-control', 'no-cache').type('text/html; charset=utf-8').send(pages.get(file));
     };
-    app.get('/', async (_req, reply) => reply.redirect('/admin'));
+    app.get('/', page('index.html'));
     app.get('/admin', page('admin.html'));
     app.get('/admin/*', page('admin.html'));
     app.get('/p/*', page('portal.html'));

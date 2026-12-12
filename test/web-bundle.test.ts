@@ -8,7 +8,7 @@ import { createTestApp } from './helpers.js';
 // Checks the REAL built dashboard (web/dist) against the real server, including the
 // strict security policy. Skipped when the web app has not been built.
 const webRoot = join(import.meta.dirname, '..', 'web', 'dist');
-const built = existsSync(join(webRoot, 'admin.html'));
+const built = existsSync(join(webRoot, 'index.html')) && existsSync(join(webRoot, 'admin.html'));
 
 describe.skipIf(!built)('built web app', () => {
   let app: FastifyInstance;
@@ -22,6 +22,7 @@ describe.skipIf(!built)('built web app', () => {
   });
 
   for (const [path, label] of [
+    ['/', 'welcome page'],
     ['/admin', 'dashboard'],
     ['/p/bakuli', 'portal'],
   ] as const) {

@@ -1,8 +1,13 @@
+import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Db } from './db.js';
 
-const MIGRATIONS_DIR = join(process.env.LAMBDA_TASK_ROOT ?? process.cwd(), 'migrations');
+const runtimeRoot = process.env.LAMBDA_TASK_ROOT ?? process.cwd();
+const runtimeMigrations = join(runtimeRoot, 'migrations');
+const MIGRATIONS_DIR = existsSync(runtimeMigrations)
+  ? runtimeMigrations
+  : join(runtimeRoot, '..', 'migrations');
 
 /** Applies every migrations/*.sql file that has not been applied yet, in name order. */
 export async function migrate(db: Db): Promise<string[]> {

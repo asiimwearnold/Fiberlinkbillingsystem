@@ -47,7 +47,12 @@ function Shell() {
     <div className="app">
       <aside className="side">
         <div className="brand">
-          <span className="brand-mark" aria-hidden="true">B</span>
+          <span className="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none">
+              <path d="M5 12a16 16 0 0 1 22 0M9 17a10 10 0 0 1 14 0m-10 5a4 4 0 0 1 6 0" stroke="currentColor" strokeLinecap="round" strokeWidth="2.4" />
+              <circle cx="16" cy="26" r="1.7" fill="currentColor" />
+            </svg>
+          </span>
           <span className="brand-copy">
             <strong title={me.tenant.name}>{me.tenant.name}</strong>
             <small>HOTSPOT BILLING</small>

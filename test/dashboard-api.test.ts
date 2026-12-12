@@ -14,6 +14,7 @@ let webRoot: string;
 beforeAll(async () => {
   webRoot = await mkdtemp(join(tmpdir(), 'web-'));
   await mkdir(join(webRoot, 'assets'));
+  await writeFile(join(webRoot, 'index.html'), '<!doctype html><title>welcome</title>');
   await writeFile(join(webRoot, 'admin.html'), '<!doctype html><title>admin</title>');
   await writeFile(join(webRoot, 'portal.html'), '<!doctype html><title>portal</title>');
   await writeFile(join(webRoot, 'favicon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
@@ -179,8 +180,9 @@ describe('serving the dashboard and portal', () => {
     expect(String(asset.headers['cache-control'])).toContain('immutable');
 
     const root = await app.inject({ url: '/' });
-    expect(root.statusCode).toBe(302);
-    expect(root.headers.location).toBe('/admin');
+    expect(root.statusCode).toBe(200);
+    expect(root.body).toContain('<title>welcome</title>');
+    expect(root.headers['cache-control']).toBe('no-cache');
     expect((await app.inject({ url: '/favicon.svg' })).statusCode).toBe(200);
   });
 
