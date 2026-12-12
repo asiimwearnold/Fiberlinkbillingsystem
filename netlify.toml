@@ -5,9 +5,9 @@ publish = "web/dist"
 [build.environment]
 NODE_VERSION = "24"
 
-[server]
-includedFiles = ["migrations/**"]
-region = "fra"
+[functions]
+directory = "netlify/functions"
+included_files = ["migrations/**"]
 
 [functions."reconcile"]
 schedule = "*/5 * * * *"
@@ -30,4 +30,19 @@ status = 200
 [[redirects]]
 from = "/p/*"
 to = "/portal.html"
+status = 200
+
+[[redirects]]
+from = "/healthz"
+to = "/.netlify/functions/api/healthz"
+status = 200
+
+[[redirects]]
+from = "/v1/*"
+to = "/.netlify/functions/api/v1/:splat"
+status = 200
+
+[[redirects]]
+from = "/portal/*"
+to = "/.netlify/functions/api/portal/:splat"
 status = 200

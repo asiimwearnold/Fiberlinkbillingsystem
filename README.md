@@ -56,14 +56,14 @@ npm run build && npm start  # or: npm run dev
 
 ## Stakeholder preview: Supabase + Netlify
 
-The project includes a Netlify Server deployment entry and `netlify.toml`. Netlify Server supports the existing Fastify API and requires Node.js 24 or later. It is currently in Early Access, so the feature must be available to your Netlify account.
+The project uses standard Netlify Functions, so it does not require Netlify Server or a credit-based plan. The dashboard and portal are static files; `/v1/*`, `/portal/*`, and `/healthz` are rewritten to a function that runs the existing Fastify routes with `app.inject`.
 
-1. Create a Supabase Free project in Frankfurt, if available, and copy its PostgreSQL connection string. The Netlify server is configured for Frankfurt; use the session pooler connection string if the direct database host is unreachable from Netlify.
+1. Create a Supabase Free project and copy its PostgreSQL Session Pooler connection string.
 2. Connect this repository to Netlify. The checked-in `netlify.toml` builds the dashboard and API, publishes `web/dist`, routes the admin and portal pages, and schedules maintenance every five minutes.
 3. Add these environment variables in Netlify with the Functions scope enabled: `DATABASE_URL`, `JWT_SECRET`, `PLATFORM_ADMIN_TOKEN`, `SECRETS_KEY`, and `SMS_PROVIDER=console`. Generate the secrets using the commands in `.env.example`. Do not upload `.env` or use real payment credentials for a stakeholder preview.
-4. Leave `HOST`, `PORT`, and `WEB_ROOT` unset in Netlify. Netlify supplies `PORT`, and the dashboard is served as static files.
+4. Leave `HOST`, `PORT`, and `WEB_ROOT` unset in Netlify. The dashboard is served as static files.
 
-The Netlify server scales to zero while idle, so the first request after inactivity may be slower. Maintenance runs through a scheduled function every five minutes instead of relying on an in-process timer. Supabase Free projects can pause after a week without activity. Use synthetic data only; the console SMS provider does not send real codes.
+Function instances can cold-start, and in-memory rate-limit state is per instance, so this is for a small stakeholder preview rather than production. The API applies database migrations when a function instance starts. Maintenance runs through a scheduled function every five minutes instead of relying on an in-process timer. Supabase Free projects can pause after a week without activity. Use synthetic data only; the console SMS provider does not send real codes.
 
 Create the first operator (once per business):
 
@@ -93,7 +93,7 @@ curl -X PUT https://YOUR-DOMAIN/v1/settings/payments/mtn_momo -H "authorization:
 ```
 
    For the MTN sandbox use `"baseUrl":"https://sandbox.momodeveloper.mtn.com","targetEnv":"sandbox","currency":"EUR"`. Production uses the address and credentials MTN gives you at onboarding (MTN is moving partners to `https://momoapi.momo.africa`, the default here).
-2. Customers use the portal endpoints below. The server also checks pending payments every minute, so a payment approved after the customer closes the page is still settled.
+2. Customers use the portal endpoints below. A standalone server checks pending payments every minute; the Netlify preview checks them every five minutes through its scheduled function.
 3. `sendCallback: true` asks MTN to call `https://YOUR-DOMAIN/v1/callbacks/mtn-momo/<slug>`. It needs `PUBLIC_BASE_URL`, and in production MTN must have registered that callback host for you. Callbacks are optional.
 4. A payment whose amount, currency or order id does not match is held with status `review` (list them with `GET /v1/payments?status=review`) and grants nothing.
 

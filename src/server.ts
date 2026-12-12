@@ -9,12 +9,15 @@ import { buildApp } from './http/app.js';
 import { migrate } from './migrate.js';
 import { AfricasTalkingSender, ConsoleSmsSender, type SmsSender } from './sms.js';
 
-export interface StartServerOptions {
+export interface CreateAppRuntimeOptions {
   serveWeb?: boolean;
+}
+
+export interface StartServerOptions extends CreateAppRuntimeOptions {
   runMaintenanceLoop?: boolean;
 }
 
-export async function startServer(options: StartServerOptions = {}) {
+export async function createAppRuntime(options: CreateAppRuntimeOptions = {}) {
   const config = loadConfig();
   const db = createPgDb(config.databaseUrl);
 
@@ -43,6 +46,11 @@ export async function startServer(options: StartServerOptions = {}) {
   }
 
   const app = await buildApp({ db, config, sms, logger: true, webRoot });
+  return { app, db, config };
+}
+
+export async function startServer(options: StartServerOptions = {}) {
+  const { app, db, config } = await createAppRuntime(options);
   let timer: NodeJS.Timeout | undefined;
   if (options.runMaintenanceLoop !== false) {
     const secretsKey = parseSecretsKey(config.secretsKey);
