@@ -37,12 +37,13 @@ export async function createAppRuntime(options: CreateAppRuntimeOptions = {}) {
     sms = new ConsoleSmsSender();
   }
 
-  const candidate = process.env.WEB_ROOT ?? join(import.meta.dirname, '..', 'web', 'dist');
-  const webRoot = options.serveWeb === false
-    ? undefined
-    : existsSync(join(candidate, 'admin.html')) ? candidate : undefined;
-  if (options.serveWeb !== false && !webRoot) {
-    console.warn(`Dashboard files not found in ${candidate}: serving the API only.`);
+  let webRoot: string | undefined;
+  if (options.serveWeb !== false) {
+    const candidate = process.env.WEB_ROOT ?? join(import.meta.dirname, '..', 'web', 'dist');
+    webRoot = existsSync(join(candidate, 'admin.html')) ? candidate : undefined;
+    if (!webRoot) {
+      console.warn(`Dashboard files not found in ${candidate}: serving the API only.`);
+    }
   }
 
   const app = await buildApp({ db, config, sms, logger: true, webRoot });
