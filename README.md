@@ -54,6 +54,17 @@ npm run build && npm start  # or: npm run dev
 
 (Locally you also need `SECRETS_KEY` in your environment; see `.env.example`.)
 
+## Stakeholder preview: Supabase + Netlify
+
+The project includes a Netlify Server deployment entry and `netlify.toml`. Netlify Server supports the existing Fastify API and requires Node.js 24 or later. It is currently in Early Access, so the feature must be available to your Netlify account.
+
+1. Create a Supabase Free project in Frankfurt, if available, and copy its PostgreSQL connection string. The Netlify server is configured for Frankfurt; use the session pooler connection string if the direct database host is unreachable from Netlify.
+2. Connect this repository to Netlify. The checked-in `netlify.toml` builds the dashboard and API, publishes `web/dist`, routes the admin and portal pages, and schedules maintenance every five minutes.
+3. Add these environment variables in Netlify with the Functions scope enabled: `DATABASE_URL`, `JWT_SECRET`, `PLATFORM_ADMIN_TOKEN`, `SECRETS_KEY`, and `SMS_PROVIDER=console`. Generate the secrets using the commands in `.env.example`. Do not upload `.env` or use real payment credentials for a stakeholder preview.
+4. Leave `HOST`, `PORT`, and `WEB_ROOT` unset in Netlify. Netlify supplies `PORT`, and the dashboard is served as static files.
+
+The Netlify server scales to zero while idle, so the first request after inactivity may be slower. Maintenance runs through a scheduled function every five minutes instead of relying on an in-process timer. Supabase Free projects can pause after a week without activity. Use synthetic data only; the console SMS provider does not send real codes.
+
 Create the first operator (once per business):
 
 ```bash

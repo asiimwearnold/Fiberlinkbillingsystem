@@ -1,0 +1,33 @@
+[build]
+command = "npm run build:web && npm run build"
+publish = "web/dist"
+
+[build.environment]
+NODE_VERSION = "24"
+
+[server]
+includedFiles = ["migrations/**"]
+region = "fra"
+
+[functions."reconcile"]
+schedule = "*/5 * * * *"
+
+[[redirects]]
+from = "/"
+to = "/admin.html"
+status = 200
+
+[[redirects]]
+from = "/admin"
+to = "/admin.html"
+status = 200
+
+[[redirects]]
+from = "/admin/*"
+to = "/admin.html"
+status = 200
+
+[[redirects]]
+from = "/p/*"
+to = "/portal.html"
+status = 200

@@ -1,0 +1,79 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { loadConfig } from './config.js';
+import { createPgDb } from './db.js';
+import { reconcilePendingPayments } from './domain/reconcile.js';
+import { parseSecretsKey } from './domain/secrets.js';
+import { advanceSubscriptions } from './domain/subscriptions.js';
+import { buildApp } from './http/app.js';
+import { migrate } from './migrate.js';
+import { AfricasTalkingSender, ConsoleSmsSender, type SmsSender } from './sms.js';
+
+export interface StartServerOptions {
+  serveWeb?: boolean;
+  runMaintenanceLoop?: boolean;
+}
+
+export async function startServer(options: StartServerOptions = {}) {
+  const config = loadConfig();
+  const db = createPgDb(config.databaseUrl);
+
+  const applied = await migrate(db);
+  if (applied.length) console.log(`Applied migrations: ${applied.join(', ')}`);
+
+  let sms: SmsSender;
+  if (config.sms.provider === 'africastalking') {
+    sms = new AfricasTalkingSender({
+      username: config.sms.username!,
+      apiKey: config.sms.apiKey!,
+      senderId: config.sms.senderId,
+      sandbox: config.sms.sandbox,
+    });
+  } else {
+    console.warn('SMS_PROVIDER=console: verification codes are printed to the log, not sent. Do not use this in production.');
+    sms = new ConsoleSmsSender();
+  }
+
+  const candidate = process.env.WEB_ROOT ?? join(import.meta.dirname, '..', 'web', 'dist');
+  const webRoot = options.serveWeb === false
+    ? undefined
+    : existsSync(join(candidate, 'admin.html')) ? candidate : undefined;
+  if (options.serveWeb !== false && !webRoot) {
+    console.warn(`Dashboard files not found in ${candidate}: serving the API only.`);
+  }
+
+  const app = await buildApp({ db, config, sms, logger: true, webRoot });
+  let timer: NodeJS.Timeout | undefined;
+  if (options.runMaintenanceLoop !== false) {
+    const secretsKey = parseSecretsKey(config.secretsKey);
+    let running = false;
+    timer = setInterval(async () => {
+      if (running) return;
+      running = true;
+      try {
+        const subs = await advanceSubscriptions(db);
+        if (subs.expired || subs.promoted) app.log.info(subs, 'subscriptions advanced');
+        const pays = await reconcilePendingPayments(db, { secretsKey });
+        if (pays.settled || pays.expired) app.log.info(pays, 'payments reconciled');
+      } catch (err) {
+        app.log.error(err, 'scheduled job failed');
+      } finally {
+        running = false;
+      }
+    }, 60_000);
+  }
+
+  let shuttingDown = false;
+  async function shutdown() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (timer) clearInterval(timer);
+    await app.close();
+    await db.close();
+  }
+  process.on('SIGTERM', () => void shutdown());
+  process.on('SIGINT', () => void shutdown());
+
+  await app.listen({ port: config.port, host: process.env.HOST || '0.0.0.0' });
+  return app;
+}
