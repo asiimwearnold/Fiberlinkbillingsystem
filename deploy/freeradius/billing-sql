@@ -1,0 +1,43 @@
+# Managed by deploy/install-platform.sh. Placeholders are filled in at install time.
+# FreeRADIUS reads and writes the same PostgreSQL database as the billing API.
+sql {
+	driver = "rlm_sql_postgresql"
+	dialect = "postgresql"
+
+	server = "localhost"
+	port = 5432
+	login = "__DB_USER__"
+	password = "__DB_PASS__"
+	radius_db = "__DB_NAME__"
+
+	acct_table1 = "radacct"
+	acct_table2 = "radacct"
+	postauth_table = "radpostauth"
+	authcheck_table = "radcheck"
+	groupcheck_table = "radgroupcheck"
+	authreply_table = "radreply"
+	groupreply_table = "radgroupreply"
+	usergroup_table = "radusergroup"
+
+	read_groups = yes
+	read_profiles = yes
+	read_clients = yes
+	client_table = "nas"
+	group_attribute = "SQL-Group"
+	deletestalesessions = yes
+	sql_user_name = "%{User-Name}"
+
+	pool {
+		start = 5
+		min = 3
+		max = 32
+		spare = 5
+		uses = 0
+		retry_delay = 30
+		lifetime = 0
+		idle_timeout = 60
+		max_retries = 5
+	}
+
+	$INCLUDE ${modconfdir}/${.:name}/main/${dialect}/queries.conf
+}

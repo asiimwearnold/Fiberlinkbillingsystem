@@ -1,0 +1,895 @@
+import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
+import fastifyJwt from '@fastify/jwt';
+import fastifyRateLimit from '@fastify/rate-limit';
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import fastifyHelmet from '@fastify/helmet';
+import fastifyStatic from '@fastify/static';
+import { z, ZodError } from 'zod';
+import type { Config } from '../config.js';
+import type { Db } from '../db.js';
+import { audit } from '../domain/audit.js';
+import {
+  KEY_FORBIDDEN,
+  PERMISSIONS,
+  ROLE_PERMISSIONS,
+  createTenantWithOwner,
+  generateApiKey,
+  hashApiKey,
+  hashPassword,
+  verifyPassword,
+  type Permission,
+  type Role,
+} from '../domain/auth.js';
+import {
+  findOrCreateCustomer,
+  getCustomer,
+  publicCustomer,
+  resetHotspotPassword,
+  type CustomerRow,
+} from '../domain/customers.js';
+import { AppError, badRequest, conflict, forbidden, notFound, unauthorized } from '../domain/errors.js';
+import { confirmPayment } from '../domain/payment-confirm.js';
+import { createPendingPayment, failPayment } from '../domain/payments.js';
+import { requestOtp, verifyOtp } from '../domain/portal.js';
+import { maskSecret, parseSecretsKey } from '../domain/secrets.js';
+import { radiusUsername } from '../domain/radius.js';
+import { createPlan, listPlans, updatePlan } from '../domain/plans.js';
+import { revenueDaily, summary } from '../domain/reports.js';
+import { radiusTraffic } from '../domain/traffic.js';
+import { activatePlan, cancelSubscription } from '../domain/subscriptions.js';
+import { createVoucherBatch, redeemVoucher } from '../domain/vouchers.js';
+import { safeEqual } from '../domain/util.js';
+import { MTN_MOMO, deleteProviderConfig, loadProvider, readProviderConfig, saveProviderConfig } from '../payments/providers.js';
+import type { MomoConfig } from '../payments/mtn-momo.js';
+import type { SmsSender } from '../sms.js';
+
+export interface AuthContext {
+  tenantId: string;
+  tenantSlug: string;
+  actorType: 'staff' | 'api_key';
+  actorId: string;
+  role: Role | null;
+  permissions: Set<string>;
+}
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    auth: AuthContext;
+  }
+}
+
+export interface BuildOptions {
+  db: Db;
+  config: Pick<Config, 'jwtSecret' | 'platformAdminToken' | 'secretsKey' | 'publicBaseUrl'>;
+  sms: SmsSender;
+  /** Used for calls to payment providers; replaced by a fake in tests. */
+  fetchImpl?: typeof fetch;
+  logger?: boolean;
+  loginRateLimit?: number;
+  portalRateLimit?: number;
+  platformRateLimit?: number;
+  /** Folder holding the built dashboard and portal (admin.html, portal.html, assets/). Omit to serve the API only. */
+  webRoot?: string;
+}
+
+const phoneField = z.string().min(9).max(20);
+const pagination = z.object({
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
+  const { db, config } = opts;
+  const secretsKey = parseSecretsKey(config.secretsKey);
+  const app = Fastify({ logger: opts.logger ?? false });
+
+  await app.register(fastifyJwt, { secret: config.jwtSecret });
+  await app.register(fastifyRateLimit, { global: false });
+  app.decorateRequest('auth', null as unknown as AuthContext);
+
+  await app.register(fastifyHelmet, {
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'"],
+        imgSrc: ["'self'", 'data:'],
+        connectSrc: ["'self'"],
+        objectSrc: ["'none'"],
+        baseUri: ["'self'"],
+        formAction: ["'self'"],
+        frameAncestors: ["'none'"],
+      },
+    },
+  });
+
+  if (opts.webRoot) {
+    const webRoot = opts.webRoot;
+    await app.register(fastifyStatic, {
+      root: join(webRoot, 'assets'),
+      prefix: '/assets/',
+      immutable: true,
+      maxAge: '1y',
+      decorateReply: false,
+    });
+    const pages = new Map<string, string>();
+    const page = (file: string) => async (_req: FastifyRequest, reply: any) => {
+      if (!pages.has(file)) pages.set(file, await readFile(join(webRoot, file), 'utf8'));
+      return reply.header('cache-control', 'no-cache').type('text/html; charset=utf-8').send(pages.get(file));
+    };
+    app.get('/', async (_req, reply) => reply.redirect('/admin'));
+    app.get('/admin', page('admin.html'));
+    app.get('/admin/*', page('admin.html'));
+    app.get('/p/*', page('portal.html'));
+    app.get('/favicon.svg', async (_req, reply) =>
+      reply.header('cache-control', 'public, max-age=86400').type('image/svg+xml').send(await readFile(join(webRoot, 'favicon.svg'))),
+    );
+  }
+
+  app.setErrorHandler((err: any, req, reply) => {
+    if (err instanceof AppError) {
+      return reply.status(err.status).send({ error: { code: err.code, message: err.message } });
+    }
+    if (err instanceof ZodError) {
+      return reply.status(400).send({
+        error: {
+          code: 'validation_error',
+          message: 'The request is not valid',
+          details: err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+        },
+      });
+    }
+    if (typeof err?.statusCode === 'number' && err.statusCode < 500) {
+      return reply.status(err.statusCode).send({ error: { code: 'bad_request', message: err.message } });
+    }
+    req.log.error(err);
+    return reply.status(500).send({ error: { code: 'internal', message: 'Something went wrong' } });
+  });
+
+  // ------------------------------------------------------------ authentication
+
+  async function authenticate(req: FastifyRequest): Promise<AuthContext> {
+    const apiKey = req.headers['x-api-key'];
+    if (typeof apiKey === 'string' && apiKey) {
+      const r = await db.query<{
+        id: string;
+        tenant_id: string;
+        scopes: string[];
+        slug: string;
+      }>(
+        `select k.id, k.tenant_id, k.scopes, t.slug
+           from api_keys k join tenants t on t.id = k.tenant_id
+          where k.key_hash = $1 and k.revoked_at is null and t.status = 'active'`,
+        [hashApiKey(apiKey)],
+      );
+      const k = r.rows[0];
+      if (!k) throw unauthorized('Invalid API key');
+      await db.query('update api_keys set last_used_at = now() where id = $1', [k.id]);
+      return {
+        tenantId: k.tenant_id,
+        tenantSlug: k.slug,
+        actorType: 'api_key',
+        actorId: k.id,
+        role: null,
+        permissions: new Set(k.scopes.filter((s) => !KEY_FORBIDDEN.includes(s as Permission))),
+      };
+    }
+
+    let payload: { kind?: string; sub?: string; tid?: string };
+    try {
+      payload = await req.jwtVerify<{ kind?: string; sub?: string; tid?: string }>();
+    } catch {
+      throw unauthorized();
+    }
+    if (payload.kind !== 'staff') throw unauthorized();
+    const r = await db.query<{ id: string; tenant_id: string; role: Role; slug: string }>(
+      `select s.id, s.tenant_id, s.role, t.slug
+         from staff s join tenants t on t.id = s.tenant_id
+        where s.id = $1 and s.tenant_id = $2 and s.active and t.status = 'active'`,
+      [payload.sub ?? null, payload.tid ?? null],
+    );
+    const s = r.rows[0];
+    if (!s) throw unauthorized('This account is no longer active');
+    return {
+      tenantId: s.tenant_id,
+      tenantSlug: s.slug,
+      actorType: 'staff',
+      actorId: s.id,
+      role: s.role,
+      permissions: new Set(ROLE_PERMISSIONS[s.role]),
+    };
+  }
+
+  /** preHandler that requires a login (or API key) holding the given permission. */
+  const guard = (permission: Permission) => async (req: FastifyRequest) => {
+    req.auth = await authenticate(req);
+    if (!req.auth.permissions.has(permission)) throw forbidden();
+  };
+
+  const actor = (a: AuthContext) => ({
+    tenantId: a.tenantId,
+    actorType: a.actorType,
+    actorId: a.actorId,
+  });
+
+  // ------------------------------------------------------------------ public
+
+  app.get('/healthz', async () => {
+    await db.query('select 1');
+    return { ok: true };
+  });
+
+  app.post(
+    '/v1/auth/login',
+    { config: { rateLimit: { max: opts.loginRateLimit ?? 10, timeWindow: '1 minute' } } },
+    async (req) => {
+      const body = z
+        .object({ tenant: z.string().min(1), email: z.string().email(), password: z.string().min(1) })
+        .parse(req.body);
+      const r = await db.query<{ id: string; tenant_id: string; password_hash: string; role: Role; name: string }>(
+        `select s.id, s.tenant_id, s.password_hash, s.role, s.name
+           from staff s join tenants t on t.id = s.tenant_id
+          where t.slug = $1 and t.status = 'active' and s.email = $2 and s.active`,
+        [body.tenant.toLowerCase(), body.email.toLowerCase()],
+      );
+      const staff = r.rows[0];
+      // Always run a password check so response time does not reveal whether the account exists.
+      const hash = staff?.password_hash ?? '$2a$10$CwTycUXWue0Thq9StjUM0uJ8.4oYDYGZDq8FqVpDDW6dtyXWfXlFy';
+      const ok = await verifyPassword(body.password, hash);
+      if (!staff || !ok) throw unauthorized('Wrong tenant, email or password');
+      const token = app.jwt.sign({ kind: 'staff', sub: staff.id, tid: staff.tenant_id }, { expiresIn: '12h' });
+      return { token, role: staff.role, name: staff.name };
+    },
+  );
+
+  app.post(
+    '/v1/platform/tenants',
+    { config: { rateLimit: { max: opts.platformRateLimit ?? 20, timeWindow: '1 minute' } } },
+    async (req, reply) => {
+      const token = req.headers['x-platform-token'];
+      if (typeof token !== 'string' || !safeEqual(token, config.platformAdminToken)) throw unauthorized();
+      const body = z
+        .object({
+          slug: z.string(),
+          name: z.string().min(1).max(100),
+          ownerEmail: z.string().email(),
+          ownerName: z.string().min(1).max(100),
+          ownerPassword: z.string(),
+        })
+        .parse(req.body);
+      const out = await db.tx(async (q) => {
+        const created = await createTenantWithOwner(q, body);
+        await audit(q, {
+          tenantId: created.tenantId,
+          actorType: 'platform',
+          action: 'tenant.create',
+          entity: 'tenant',
+          entityId: created.tenantId,
+          meta: { slug: body.slug },
+        });
+        return created;
+      });
+      return reply.status(201).send({ tenantId: out.tenantId, slug: body.slug });
+    },
+  );
+
+  app.get(
+    '/v1/me',
+    {
+      preHandler: async (req: FastifyRequest) => {
+        req.auth = await authenticate(req);
+      },
+    },
+    async (req) => {
+      const t = await db.query<{ name: string; slug: string }>('select name, slug from tenants where id = $1', [req.auth.tenantId]);
+      return {
+        tenant: t.rows[0],
+        role: req.auth.role,
+        actorType: req.auth.actorType,
+        permissions: [...req.auth.permissions].sort(),
+      };
+    },
+  );
+
+  // ------------------------------------------------------------------- plans
+
+  app.get('/v1/plans', { preHandler: guard('plans:read') }, async (req) => {
+    const { all } = z.object({ all: z.enum(['true', 'false']).optional() }).parse(req.query);
+    return { plans: await listPlans(db, req.auth.tenantId, all === 'true') };
+  });
+
+  app.post('/v1/plans', { preHandler: guard('plans:write') }, async (req, reply) => {
+    const body = z
+      .object({
+        name: z.string().min(1).max(80),
+        price: z.number().int().min(0),
+        durationMinutes: z.number().int().min(1).max(525600),
+        rateLimit: z.string().regex(/^[0-9]+[kKmM]?\/[0-9]+[kKmM]?$/).nullable().optional(),
+        dataCapMb: z.number().int().min(1).max(4000).nullable().optional(),
+        sharedUsers: z.number().int().min(1).max(10).optional(),
+        maxFreePerCustomer: z.number().int().min(1).nullable().optional(),
+      })
+      .parse(req.body);
+    const plan = await db.tx(async (q) => {
+      const p = await createPlan(q, req.auth.tenantId, body);
+      await audit(q, { ...actor(req.auth), action: 'plan.create', entity: 'plan', entityId: p.id, meta: body });
+      return p;
+    });
+    return reply.status(201).send(plan);
+  });
+
+  app.patch('/v1/plans/:id', { preHandler: guard('plans:write') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const body = z
+      .object({
+        name: z.string().min(1).max(80).optional(),
+        price: z.number().int().min(0).optional(),
+        active: z.boolean().optional(),
+        rateLimit: z.string().regex(/^[0-9]+[kKmM]?\/[0-9]+[kKmM]?$/).nullable().optional(),
+      })
+      .parse(req.body);
+    return db.tx(async (q) => {
+      const p = await updatePlan(q, req.auth.tenantId, id, body);
+      await audit(q, { ...actor(req.auth), action: 'plan.update', entity: 'plan', entityId: id, meta: body });
+      return p;
+    });
+  });
+
+  // --------------------------------------------------------------- customers
+
+  app.get('/v1/customers', { preHandler: guard('customers:read') }, async (req) => {
+    const { limit, offset } = pagination.parse(req.query);
+    const { q } = z.object({ q: z.string().max(40).optional() }).parse(req.query);
+    // Phones are stored as 2567XXXXXXXX, but people type 07XX..., so drop a leading 0 before matching.
+    const digits = (q ?? '').replace(/\D+/g, '').replace(/^0/, '');
+    const r = await db.query(
+      `select c.*,
+              (select p.name from subscriptions s join plans p on p.id = s.plan_id
+                where s.customer_id = c.id and s.status = 'active') as active_plan,
+              (select s.expires_at from subscriptions s where s.customer_id = c.id and s.status = 'active') as active_until
+         from customers c
+        where c.tenant_id = $1 and ($5 = '' or ($2 <> '' and c.phone like '%' || $2 || '%') or lower(coalesce(c.name, '')) like '%' || lower($5) || '%')
+        order by c.created_at desc limit $3 offset $4`,
+      [req.auth.tenantId, digits, limit, offset, q ?? ''],
+    );
+    return {
+      customers: r.rows.map((row: any) => ({ ...publicCustomer(row), activePlan: row.active_plan, activeUntil: row.active_until })),
+    };
+  });
+
+  app.post('/v1/customers', { preHandler: guard('customers:write') }, async (req, reply) => {
+    const body = z.object({ phone: phoneField, name: z.string().max(100).optional() }).parse(req.body);
+    const out = await db.tx(async (q) => {
+      const res = await findOrCreateCustomer(q, req.auth.tenantId, body.phone, body.name);
+      if (res.created) {
+        await audit(q, { ...actor(req.auth), action: 'customer.create', entity: 'customer', entityId: res.customer.id });
+      }
+      return res;
+    });
+    return reply
+      .status(out.created ? 201 : 200)
+      .send({ ...publicCustomer(out.customer), hotspotPassword: out.customer.hotspot_password, created: out.created });
+  });
+
+  app.get('/v1/customers/:id', { preHandler: guard('customers:read') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const c = await getCustomer(db, req.auth.tenantId, id);
+    const subs = await db.query(
+      `select s.id, s.status, s.starts_at as "startsAt", s.expires_at as "expiresAt", s.source, p.name as plan
+         from subscriptions s join plans p on p.id = s.plan_id
+        where s.customer_id = $1 and s.tenant_id = $2 order by s.starts_at desc limit 20`,
+      [id, req.auth.tenantId],
+    );
+    return { ...publicCustomer(c), subscriptions: subs.rows };
+  });
+
+  app.post('/v1/customers/:id/reset-password', { preHandler: guard('customers:write') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    return db.tx(async (q) => {
+      const hotspotPassword = await resetHotspotPassword(q, req.auth.tenantId, id);
+      await audit(q, { ...actor(req.auth), action: 'customer.reset_password', entity: 'customer', entityId: id });
+      return { hotspotPassword };
+    });
+  });
+
+  app.post('/v1/customers/:id/subscriptions', { preHandler: guard('subscriptions:write') }, async (req, reply) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const body = z.object({ planId: z.string().uuid() }).parse(req.body);
+    const sub = await db.tx(async (q) => {
+      const s = await activatePlan(q, { id: req.auth.tenantId, slug: req.auth.tenantSlug }, id, body.planId, {
+        source: 'admin',
+      });
+      await audit(q, {
+        ...actor(req.auth),
+        action: 'subscription.create',
+        entity: 'subscription',
+        entityId: s.id,
+        meta: { customerId: id, planId: body.planId },
+      });
+      return s;
+    });
+    return reply.status(201).send({
+      id: sub.id,
+      status: sub.status,
+      startsAt: sub.starts_at,
+      expiresAt: sub.expires_at,
+    });
+  });
+
+  app.post('/v1/subscriptions/:id/cancel', { preHandler: guard('subscriptions:write') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    return db.tx(async (q) => {
+      const s = await cancelSubscription(q, req.auth.tenantId, id);
+      await audit(q, { ...actor(req.auth), action: 'subscription.cancel', entity: 'subscription', entityId: id });
+      return { id: s.id, status: 'cancelled' };
+    });
+  });
+
+  // ---------------------------------------------------------------- vouchers
+
+  app.post('/v1/voucher-batches', { preHandler: guard('vouchers:write') }, async (req, reply) => {
+    const body = z
+      .object({ planId: z.string().uuid(), quantity: z.number().int().min(1).max(500), note: z.string().max(200).optional() })
+      .parse(req.body);
+    const createdBy = req.auth.actorType === 'staff' ? req.auth.actorId : null;
+    const out = await db.tx(async (q) => {
+      const b = await createVoucherBatch(q, req.auth.tenantId, body.planId, body.quantity, createdBy, body.note);
+      await audit(q, {
+        ...actor(req.auth),
+        action: 'voucher_batch.create',
+        entity: 'voucher_batch',
+        entityId: b.batchId,
+        meta: { planId: body.planId, quantity: body.quantity },
+      });
+      return b;
+    });
+    return reply.status(201).send(out);
+  });
+
+  app.get('/v1/vouchers', { preHandler: guard('vouchers:read') }, async (req) => {
+    const { limit, offset } = pagination.parse(req.query);
+    const { status } = z.object({ status: z.enum(['unused', 'redeemed', 'void']).optional() }).parse(req.query);
+    // Agents only see vouchers from batches they created.
+    const ownOnly = req.auth.role === 'agent';
+    const r = await db.query(
+      `select v.code, v.status, p.name as plan, v.created_at as "createdAt", v.redeemed_at as "redeemedAt"
+         from vouchers v join plans p on p.id = v.plan_id join voucher_batches b on b.id = v.batch_id
+        where v.tenant_id = $1 and ($2::text is null or v.status = $2)
+          and (not $3::boolean or b.created_by = $4::uuid)
+        order by v.created_at desc limit $5 offset $6`,
+      [req.auth.tenantId, status ?? null, ownOnly, ownOnly ? req.auth.actorId : null, limit, offset],
+    );
+    return { vouchers: r.rows };
+  });
+
+  app.post('/v1/vouchers/redeem', { preHandler: guard('vouchers:write') }, async (req) => {
+    const body = z
+      .object({ code: z.string().min(4).max(20), phone: phoneField, name: z.string().max(100).optional() })
+      .parse(req.body);
+    return db.tx(async (q) => {
+      const out = await redeemVoucher(q, { id: req.auth.tenantId, slug: req.auth.tenantSlug }, body.code, body.phone, body.name);
+      await audit(q, {
+        ...actor(req.auth),
+        action: 'voucher.redeem',
+        entity: 'customer',
+        entityId: out.customerId,
+        meta: { code: body.code.trim().toUpperCase() },
+      });
+      return {
+        customerId: out.customerId,
+        hotspotPassword: out.hotspotPassword,
+        subscription: {
+          id: out.subscription.id,
+          status: out.subscription.status,
+          startsAt: out.subscription.starts_at,
+          expiresAt: out.subscription.expires_at,
+        },
+      };
+    });
+  });
+
+  // ----------------------------------------------------------------- reports
+
+  app.get('/v1/reports/summary', { preHandler: guard('reports:read') }, async (req) => summary(db, req.auth.tenantId));
+
+  app.get('/v1/reports/traffic', { preHandler: guard('traffic:read') }, async (req) =>
+    radiusTraffic(db, req.auth.tenantId),
+  );
+
+  app.get('/v1/reports/revenue-daily', { preHandler: guard('reports:read') }, async (req) => {
+    const { days } = z.object({ days: z.coerce.number().int().min(7).max(90).default(30) }).parse(req.query);
+    return { currency: 'UGX', days: await revenueDaily(db, req.auth.tenantId, days) };
+  });
+
+  app.get('/v1/audit', { preHandler: guard('audit:read') }, async (req) => {
+    const { limit, offset } = pagination.parse(req.query);
+    const r = await db.query(
+      `select id, actor_type as "actorType", actor_id as "actorId", action, entity, entity_id as "entityId",
+              meta, created_at as "createdAt"
+         from audit_log where tenant_id = $1 order by id desc limit $2 offset $3`,
+      [req.auth.tenantId, limit, offset],
+    );
+    return { entries: r.rows };
+  });
+
+  // ------------------------------------------------------------------- staff
+
+  app.get('/v1/staff', { preHandler: guard('staff:manage') }, async (req) => {
+    const r = await db.query(
+      `select id, email, name, role, active, created_at as "createdAt" from staff where tenant_id = $1 order by created_at`,
+      [req.auth.tenantId],
+    );
+    return { staff: r.rows };
+  });
+
+  app.post('/v1/staff', { preHandler: guard('staff:manage') }, async (req, reply) => {
+    const body = z
+      .object({
+        email: z.string().email(),
+        name: z.string().min(1).max(100),
+        role: z.enum(['manager', 'support', 'agent', 'viewer']),
+        password: z.string().min(10).max(200),
+      })
+      .parse(req.body);
+    const hash = await hashPassword(body.password);
+    try {
+      const id = await db.tx(async (q) => {
+        const r = await q.query<{ id: string }>(
+          `insert into staff (tenant_id, email, name, role, password_hash) values ($1, $2, $3, $4, $5) returning id`,
+          [req.auth.tenantId, body.email.toLowerCase(), body.name, body.role, hash],
+        );
+        await audit(q, {
+          ...actor(req.auth),
+          action: 'staff.create',
+          entity: 'staff',
+          entityId: r.rows[0]!.id,
+          meta: { email: body.email, role: body.role },
+        });
+        return r.rows[0]!.id;
+      });
+      return reply.status(201).send({ id, email: body.email.toLowerCase(), role: body.role });
+    } catch (err: any) {
+      if (err?.code === '23505') throw conflict('email_taken', 'A team member with that email already exists');
+      throw err;
+    }
+  });
+
+  app.post('/v1/staff/:id/deactivate', { preHandler: guard('staff:manage') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    return db.tx(async (q) => {
+      const r = await q.query(
+        `update staff set active = false where id = $1 and tenant_id = $2 and role <> 'owner' returning id`,
+        [id, req.auth.tenantId],
+      );
+      if (!r.rows[0]) throw notFound('Team member (the owner cannot be deactivated)');
+      await audit(q, { ...actor(req.auth), action: 'staff.deactivate', entity: 'staff', entityId: id });
+      return { id, active: false };
+    });
+  });
+
+  // ---------------------------------------------------------------- API keys
+
+  app.get('/v1/api-keys', { preHandler: guard('apikeys:manage') }, async (req) => {
+    const r = await db.query(
+      `select id, name, key_prefix as "prefix", scopes, created_at as "createdAt", last_used_at as "lastUsedAt",
+              revoked_at as "revokedAt"
+         from api_keys where tenant_id = $1 order by created_at desc`,
+      [req.auth.tenantId],
+    );
+    return { keys: r.rows };
+  });
+
+  app.post('/v1/api-keys', { preHandler: guard('apikeys:manage') }, async (req, reply) => {
+    const body = z
+      .object({
+        name: z.string().min(1).max(80),
+        scopes: z
+          .array(z.enum(PERMISSIONS.filter((p) => !KEY_FORBIDDEN.includes(p)) as [Permission, ...Permission[]]))
+          .min(1),
+      })
+      .parse(req.body);
+    const k = generateApiKey();
+    const createdBy = req.auth.actorType === 'staff' ? req.auth.actorId : null;
+    const id = await db.tx(async (q) => {
+      const r = await q.query<{ id: string }>(
+        `insert into api_keys (tenant_id, name, key_prefix, key_hash, scopes, created_by)
+         values ($1, $2, $3, $4, $5, $6) returning id`,
+        [req.auth.tenantId, body.name, k.prefix, k.hash, body.scopes, createdBy],
+      );
+      await audit(q, {
+        ...actor(req.auth),
+        action: 'api_key.create',
+        entity: 'api_key',
+        entityId: r.rows[0]!.id,
+        meta: { name: body.name, scopes: body.scopes },
+      });
+      return r.rows[0]!.id;
+    });
+    // The full key is shown only now; only its hash is stored.
+    return reply.status(201).send({ id, key: k.key, prefix: k.prefix, scopes: body.scopes });
+  });
+
+  app.delete('/v1/api-keys/:id', { preHandler: guard('apikeys:manage') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    return db.tx(async (q) => {
+      const r = await q.query(
+        `update api_keys set revoked_at = now() where id = $1 and tenant_id = $2 and revoked_at is null returning id`,
+        [id, req.auth.tenantId],
+      );
+      if (!r.rows[0]) throw notFound('API key');
+      await audit(q, { ...actor(req.auth), action: 'api_key.revoke', entity: 'api_key', entityId: id });
+      return { id, revoked: true };
+    });
+  });
+
+  // ------------------------------------------------------- payment settings
+
+  const momoSettings = z.object({
+    baseUrl: z.string().url().startsWith('https://').default('https://momoapi.momo.africa'),
+    targetEnv: z.string().min(1).max(40).default('mtnuganda'),
+    currency: z.string().length(3).default('UGX'),
+    subscriptionKey: z.string().min(8).max(200),
+    apiUser: z.string().min(4).max(200),
+    apiKey: z.string().min(4).max(200),
+    sendCallback: z.boolean().default(false),
+  });
+
+  app.get('/v1/settings/payments', { preHandler: guard('settings:manage') }, async (req) => {
+    const cfg = await readProviderConfig<MomoConfig>(db, secretsKey, req.auth.tenantId, MTN_MOMO);
+    return {
+      mtn_momo: cfg
+        ? {
+            configured: true,
+            baseUrl: cfg.baseUrl,
+            targetEnv: cfg.targetEnv,
+            currency: cfg.currency,
+            apiUser: maskSecret(cfg.apiUser),
+            subscriptionKey: maskSecret(cfg.subscriptionKey),
+            callbackEnabled: Boolean(cfg.callbackUrl),
+          }
+        : { configured: false },
+    };
+  });
+
+  app.put('/v1/settings/payments/mtn_momo', { preHandler: guard('settings:manage') }, async (req) => {
+    const body = momoSettings.parse(req.body);
+    let callbackUrl: string | undefined;
+    if (body.sendCallback) {
+      if (!config.publicBaseUrl) {
+        throw badRequest('callback_unavailable', 'Set PUBLIC_BASE_URL on the server before enabling callbacks');
+      }
+      callbackUrl = `${config.publicBaseUrl}/v1/callbacks/mtn-momo/${req.auth.tenantSlug}`;
+    }
+    const { sendCallback: _unused, ...rest } = body;
+    const cfg: MomoConfig = { ...rest, callbackUrl };
+    await db.tx(async (q) => {
+      await saveProviderConfig(q, secretsKey, req.auth.tenantId, MTN_MOMO, cfg);
+      await audit(q, {
+        ...actor(req.auth),
+        action: 'settings.payments.update',
+        entity: 'payment_provider',
+        entityId: MTN_MOMO,
+        meta: { baseUrl: cfg.baseUrl, targetEnv: cfg.targetEnv, currency: cfg.currency, callbackEnabled: Boolean(callbackUrl) },
+      });
+    });
+    return { configured: true, callbackUrl: callbackUrl ?? null };
+  });
+
+  app.delete('/v1/settings/payments/mtn_momo', { preHandler: guard('settings:manage') }, async (req) => {
+    return db.tx(async (q) => {
+      const removed = await deleteProviderConfig(q, req.auth.tenantId, MTN_MOMO);
+      if (!removed) throw notFound('Payment settings');
+      await audit(q, { ...actor(req.auth), action: 'settings.payments.delete', entity: 'payment_provider', entityId: MTN_MOMO });
+      return { configured: false };
+    });
+  });
+
+  app.get('/v1/payments', { preHandler: guard('customers:read') }, async (req) => {
+    const { limit, offset } = pagination.parse(req.query);
+    const { status } = z.object({ status: z.enum(['pending', 'succeeded', 'failed', 'review']).optional() }).parse(req.query);
+    const r = await db.query(
+      `select p.id, p.status, p.amount, p.currency, p.provider, p.created_at as "createdAt",
+              p.completed_at as "completedAt", c.phone, pl.name as plan
+         from payments p join customers c on c.id = p.customer_id join plans pl on pl.id = p.plan_id
+        where p.tenant_id = $1 and ($2::text is null or p.status = $2)
+        order by p.created_at desc limit $3 offset $4`,
+      [req.auth.tenantId, status ?? null, limit, offset],
+    );
+    return { payments: r.rows };
+  });
+
+  // ---------------------------------------------------------- customer portal
+
+  const portalLimit = (max: number) => ({ rateLimit: { max: opts.portalRateLimit ?? max, timeWindow: '1 minute' } });
+
+  async function portalTenant(slug: string) {
+    const r = await db.query<{ id: string; slug: string; name: string }>(
+      `select id, slug, name from tenants where slug = $1 and status = 'active'`,
+      [slug.toLowerCase()],
+    );
+    if (!r.rows[0]) throw notFound('Operator');
+    return r.rows[0];
+  }
+
+  async function portalCustomer(req: FastifyRequest, tenantId: string): Promise<CustomerRow> {
+    let payload: { kind?: string; sub?: string; tid?: string };
+    try {
+      payload = await req.jwtVerify<{ kind?: string; sub?: string; tid?: string }>();
+    } catch {
+      throw unauthorized();
+    }
+    if (payload.kind !== 'customer' || payload.tid !== tenantId) throw unauthorized();
+    const c = await db.query<CustomerRow>('select * from customers where id = $1 and tenant_id = $2', [payload.sub ?? null, tenantId]);
+    if (!c.rows[0]) throw unauthorized();
+    return c.rows[0];
+  }
+
+  const slugParam = z.object({ slug: z.string().min(2).max(30) });
+
+  app.get('/portal/:slug/plans', { config: portalLimit(60) }, async (req) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const plans = await listPlans(db, t.id);
+    return {
+      operator: t.name,
+      plans: plans.map((p) => ({
+        id: p.id,
+        name: p.name,
+        price: p.price,
+        currency: p.currency,
+        durationMinutes: p.durationMinutes,
+        rateLimit: p.rateLimit,
+        dataCapMb: p.dataCapMb,
+      })),
+    };
+  });
+
+  app.post('/portal/:slug/otp/request', { config: portalLimit(10) }, async (req) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const body = z.object({ phone: phoneField }).parse(req.body);
+    await requestOtp(db, opts.sms, t, body.phone);
+    return { sent: true };
+  });
+
+  app.post('/portal/:slug/otp/verify', { config: portalLimit(20) }, async (req) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const body = z.object({ phone: phoneField, code: z.string().regex(/^\d{6}$/) }).parse(req.body);
+    const { customer, created } = await verifyOtp(db, t, body.phone, body.code);
+    if (created) {
+      await audit(db, { tenantId: t.id, actorType: 'system', action: 'customer.register', entity: 'customer', entityId: customer.id });
+    }
+    const token = app.jwt.sign({ kind: 'customer', sub: customer.id, tid: t.id }, { expiresIn: '2h' });
+    return { token, isNew: created, phone: customer.phone };
+  });
+
+  app.get('/portal/:slug/me', { config: portalLimit(60) }, async (req) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const c = await portalCustomer(req, t.id);
+    const subs = await db.query(
+      `select s.id, s.status, s.starts_at as "startsAt", s.expires_at as "expiresAt", p.name as plan
+         from subscriptions s join plans p on p.id = s.plan_id
+        where s.customer_id = $1 and s.status in ('active', 'queued') order by s.starts_at`,
+      [c.id],
+    );
+    return {
+      phone: c.phone,
+      name: c.name,
+      // On the hotspot login page the customer types their phone number and this password.
+      hotspot: { username: c.phone, password: c.hotspot_password, networkUser: radiusUsername(t.slug, c.phone) },
+      subscriptions: subs.rows,
+    };
+  });
+
+  app.post('/portal/:slug/purchase', { config: portalLimit(15) }, async (req, reply) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const customer = await portalCustomer(req, t.id);
+    const body = z.object({ planId: z.string().uuid() }).parse(req.body);
+
+    const planRes = await db.query<{ id: string; name: string; price: number; currency: string; active: boolean }>(
+      'select id, name, price, currency, active from plans where id = $1 and tenant_id = $2',
+      [body.planId, t.id],
+    );
+    const plan = planRes.rows[0];
+    if (!plan || !plan.active) throw notFound('Plan');
+
+    if (plan.price === 0) {
+      const sub = await db.tx(async (q) => {
+        const s = await activatePlan(q, t, customer.id, plan.id, { source: 'free' });
+        await audit(q, { tenantId: t.id, actorType: 'system', action: 'subscription.free', entity: 'subscription', entityId: s.id, meta: { customerId: customer.id } });
+        return s;
+      });
+      return reply.status(201).send({ status: 'active', subscription: { id: sub.id, status: sub.status, startsAt: sub.starts_at, expiresAt: sub.expires_at } });
+    }
+
+    const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl);
+    if (!provider) throw new AppError(503, 'payments_unavailable', 'Mobile money payments are not available right now');
+
+    const pending = await db.query<{ n: number }>(
+      `select count(*)::int as n from payments where customer_id = $1 and status = 'pending' and created_at > now() - interval '10 minutes'`,
+      [customer.id],
+    );
+    if (pending.rows[0]!.n >= 3) throw new AppError(429, 'too_many_requests', 'Please finish or wait for your earlier payment requests first');
+
+    const reference = randomUUID();
+    const paymentId = await createPendingPayment(db, t.id, customer.id, plan.id, MTN_MOMO, reference);
+    try {
+      await provider.requestPayment({
+        reference,
+        amount: plan.price,
+        currency: plan.currency,
+        phone: customer.phone,
+        externalId: paymentId,
+        message: `WiFi ${plan.name}`,
+      });
+    } catch (err) {
+      req.log.warn({ err }, 'payment request failed');
+      await failPayment(db, paymentId, { error: (err as Error).message });
+      throw new AppError(502, 'payment_request_failed', 'Could not start the mobile money payment. Please try again.');
+    }
+    return reply.status(202).send({ paymentId, status: 'pending' });
+  });
+
+  app.get('/portal/:slug/payments/:id', { config: portalLimit(60) }, async (req) => {
+    const params = slugParam.extend({ id: z.string().uuid() }).parse(req.params);
+    const t = await portalTenant(params.slug);
+    const customer = await portalCustomer(req, t.id);
+    const found = await db.query<{ status: string }>('select status from payments where id = $1 and tenant_id = $2 and customer_id = $3', [
+      params.id,
+      t.id,
+      customer.id,
+    ]);
+    if (!found.rows[0]) throw notFound('Payment');
+    let status = found.rows[0].status;
+    if (status === 'pending') {
+      const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl);
+      if (provider) {
+        try {
+          status = await confirmPayment(db, provider, params.id);
+        } catch (err) {
+          req.log.warn({ err }, 'payment check failed');
+        }
+      }
+    }
+    return { id: params.id, status };
+  });
+
+  app.post('/portal/:slug/redeem', { config: portalLimit(10) }, async (req) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const customer = await portalCustomer(req, t.id);
+    const body = z.object({ code: z.string().min(4).max(20) }).parse(req.body);
+    return db.tx(async (q) => {
+      const out = await redeemVoucher(q, t, body.code, customer.phone);
+      await audit(q, { tenantId: t.id, actorType: 'system', action: 'voucher.redeem', entity: 'customer', entityId: customer.id, meta: { code: body.code.trim().toUpperCase() } });
+      return { subscription: { id: out.subscription.id, status: out.subscription.status, startsAt: out.subscription.starts_at, expiresAt: out.subscription.expires_at } };
+    });
+  });
+
+  // MTN calls this after the customer approves or declines. We only read the order id from the
+  // body, then ask MTN directly what happened.
+  app.route({
+    method: ['POST', 'PUT'],
+    url: '/v1/callbacks/mtn-momo/:slug',
+    config: { rateLimit: { max: 300, timeWindow: '1 minute' } },
+    handler: async (req) => {
+      const t = await portalTenant(slugParam.parse(req.params).slug);
+      const body = z.object({ externalId: z.string().uuid() }).passthrough().safeParse(req.body);
+      if (!body.success) throw badRequest('invalid_callback', 'Missing or invalid externalId');
+      const pay = await db.query<{ id: string }>(
+        `select id from payments where id = $1 and tenant_id = $2 and provider = $3`,
+        [body.data.externalId, t.id, MTN_MOMO],
+      );
+      if (!pay.rows[0]) throw notFound('Payment');
+      const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl);
+      if (!provider) throw notFound('Payment settings');
+      try {
+        await confirmPayment(db, provider, pay.rows[0].id);
+      } catch (err) {
+        req.log.warn({ err }, 'callback confirmation failed');
+      }
+      return { ok: true };
+    },
+  });
+
+  return app;
+}

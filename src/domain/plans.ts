@@ -1,0 +1,85 @@
+import type { Queryable } from '../db.js';
+import { conflict, notFound } from './errors.js';
+
+export interface PlanInput {
+  name: string;
+  price: number;
+  durationMinutes: number;
+  rateLimit?: string | null;
+  dataCapMb?: number | null;
+  sharedUsers?: number;
+  maxFreePerCustomer?: number | null;
+}
+
+const toApi = (p: any) => ({
+  id: p.id,
+  name: p.name,
+  price: p.price,
+  currency: p.currency,
+  durationMinutes: p.duration_minutes,
+  rateLimit: p.rate_limit,
+  dataCapMb: p.data_cap_mb,
+  sharedUsers: p.shared_users,
+  maxFreePerCustomer: p.max_free_per_customer,
+  active: p.active,
+  createdAt: p.created_at,
+});
+
+export async function createPlan(q: Queryable, tenantId: string, i: PlanInput) {
+  try {
+    const r = await q.query(
+      `insert into plans (tenant_id, name, price, duration_minutes, rate_limit, data_cap_mb, shared_users, max_free_per_customer)
+       values ($1, $2, $3, $4, $5, $6, $7, $8) returning *`,
+      [
+        tenantId,
+        i.name,
+        i.price,
+        i.durationMinutes,
+        i.rateLimit ?? null,
+        i.dataCapMb ?? null,
+        i.sharedUsers ?? 1,
+        i.price === 0 ? (i.maxFreePerCustomer ?? null) : null,
+      ],
+    );
+    return toApi(r.rows[0]);
+  } catch (err: any) {
+    if (err?.code === '23505') throw conflict('plan_exists', 'A plan with that name already exists');
+    throw err;
+  }
+}
+
+export async function listPlans(q: Queryable, tenantId: string, includeInactive = false) {
+  const r = await q.query(
+    `select * from plans where tenant_id = $1 ${includeInactive ? '' : 'and active'} order by price, name`,
+    [tenantId],
+  );
+  return r.rows.map(toApi);
+}
+
+export async function updatePlan(
+  q: Queryable,
+  tenantId: string,
+  id: string,
+  patch: { name?: string; price?: number; active?: boolean; rateLimit?: string | null },
+) {
+  const cur = await q.query('select * from plans where id = $1 and tenant_id = $2', [id, tenantId]);
+  if (!cur.rows[0]) throw notFound('Plan');
+  const p = cur.rows[0];
+  try {
+    const r = await q.query(
+      `update plans set name = $3, price = $4, active = $5, rate_limit = $6 where id = $1 and tenant_id = $2 returning *`,
+      [
+        id,
+        tenantId,
+        patch.name ?? p.name,
+        patch.price ?? p.price,
+        patch.active ?? p.active,
+        patch.rateLimit === undefined ? p.rate_limit : patch.rateLimit,
+      ],
+    );
+    return toApi(r.rows[0]);
+  } catch (err: any) {
+    if (err?.code === '23505') throw conflict('plan_exists', 'A plan with that name already exists');
+    throw err;
+  }
+}

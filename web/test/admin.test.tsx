@@ -1,0 +1,177 @@
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { App } from '../src/admin/App';
+import { OWNER_PASSWORD, client, goTo, login, makeTenant, startBackend } from './helpers';
+
+let backend: Awaited<ReturnType<typeof startBackend>>;
+
+beforeAll(async () => {
+  backend = await startBackend();
+});
+afterAll(async () => {
+  await backend.app.close();
+  await backend.db.close();
+});
+
+async function signIn(user: ReturnType<typeof userEvent.setup>, slug: string, email: string, password = OWNER_PASSWORD) {
+  goTo('/admin');
+  render(<App fetchImpl={backend.fetchImpl} />);
+  await user.type(await screen.findByLabelText('Operator name'), slug);
+  await user.type(screen.getByLabelText('Email'), email);
+  await user.type(screen.getByLabelText('Password'), password);
+  await user.click(screen.getByRole('button', { name: 'Sign in' }));
+}
+
+describe('dashboard sign-in', () => {
+  it('shows an error for a wrong password and lets the owner in with the right one', async () => {
+    const t = await makeTenant(backend.app, 'ui-login');
+    const user = userEvent.setup();
+    await signIn(user, 'ui-login', t.email, 'wrong-password-here');
+    expect(await screen.findByRole('alert')).toHaveTextContent(/wrong/i);
+
+    await user.clear(screen.getByLabelText('Password'));
+    await user.type(screen.getByLabelText('Password'), OWNER_PASSWORD);
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(await screen.findByRole('heading', { name: 'Overview' })).toBeInTheDocument();
+    expect(screen.getAllByText('ui-login WiFi')).toHaveLength(2);
+
+    for (const name of ['Customers', 'Traffic', 'Plans', 'Vouchers', 'Payments', 'Team', 'API keys', 'Settings', 'Activity log']) {
+      expect(screen.getByRole('link', { name })).toBeInTheDocument();
+    }
+
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+  });
+
+  it('shows the FreeRADIUS setup state on the traffic page before a router reports', async () => {
+    const t = await makeTenant(backend.app, 'ui-traffic');
+    const user = userEvent.setup();
+    await signIn(user, 'ui-traffic', t.email);
+    await user.click(await screen.findByRole('link', { name: 'Traffic' }));
+    expect(await screen.findByRole('heading', { name: 'Traffic & routers' })).toBeInTheDocument();
+    expect(await screen.findByText('Waiting for FreeRADIUS accounting')).toBeInTheDocument();
+    expect(screen.getByText(/appears here automatically after its first customer accounting record/i)).toBeInTheDocument();
+  });
+});
+
+describe('running the business from the dashboard', () => {
+  it('creates a plan, adds a customer, gives them the plan, and shows it in the list', async () => {
+    const t = await makeTenant(backend.app, 'ui-biz');
+    const user = userEvent.setup();
+    await signIn(user, 'ui-biz', t.email);
+    await screen.findByRole('heading', { name: 'Overview' });
+
+    // Plans
+    await user.click(screen.getByRole('link', { name: 'Plans' }));
+    await screen.findByRole('heading', { name: 'Plans' });
+    await user.click(screen.getByRole('button', { name: 'New plan' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText('Plan name'), 'Daily 2 Mbps');
+    await user.type(within(dialog).getByLabelText('Price (UGX)'), '1000');
+    await user.type(within(dialog).getByLabelText('Speed (Mbps)'), '2');
+    await user.click(within(dialog).getByRole('button', { name: 'Create plan' }));
+    expect(await screen.findByText('Daily 2 Mbps')).toBeInTheDocument();
+    expect(screen.getByText('UGX 1,000')).toBeInTheDocument();
+    expect(screen.getByText('1 day')).toBeInTheDocument();
+    expect(screen.getByText('2 Mbps')).toBeInTheDocument();
+
+    // Customers
+    await user.click(screen.getByRole('link', { name: 'Customers' }));
+    await screen.findByRole('heading', { name: 'Customers' });
+    await user.click(screen.getByRole('button', { name: 'Add customer' }));
+    const add = await screen.findByRole('dialog');
+    await user.type(within(add).getByLabelText('Phone number'), '0772 500 001');
+    await user.type(within(add).getByLabelText('Name (optional)'), 'Alice');
+    await user.click(within(add).getByRole('button', { name: 'Add customer' }));
+    expect(await within(add).findByText('Customer added')).toBeInTheDocument();
+    expect(within(add).getByText('0772 500 001')).toBeInTheDocument();
+    expect(within(add).getByText(/^\d{6}$/)).toBeInTheDocument();
+    await user.click(within(add).getByRole('button', { name: 'Done' }));
+
+    const row = await screen.findByRole('button', { name: 'Open 0772 500 001' });
+    await user.click(row);
+    const detail = await screen.findByRole('dialog');
+    await within(detail).findByText('Give a plan');
+    await user.selectOptions(await within(detail).findByLabelText('Plan'), 'Daily 2 Mbps');
+    await user.click(within(detail).getByRole('button', { name: 'Give plan' }));
+    expect(await within(detail).findByText('active')).toBeInTheDocument();
+
+    // Closing the detail refreshes the list, which now shows their plan.
+    await user.click(within(detail).getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.getByText('Daily 2 Mbps')).toBeInTheDocument());
+
+    // The overview reflects it.
+    await user.click(screen.getByRole('link', { name: 'Overview' }));
+    await screen.findByRole('heading', { name: 'Overview' });
+    expect(await screen.findByText('Active subscriptions')).toBeInTheDocument();
+  });
+
+  it('creates vouchers and shows the codes', async () => {
+    const t = await makeTenant(backend.app, 'ui-vouch');
+    const api = client(backend.app, { token: await login(backend.app, 'ui-vouch', t.email) });
+    await api.post('/v1/plans', { name: 'Hourly', price: 500, durationMinutes: 60 });
+    const user = userEvent.setup();
+    await signIn(user, 'ui-vouch', t.email);
+    await user.click(await screen.findByRole('link', { name: 'Vouchers' }));
+    await user.click(await screen.findByRole('button', { name: 'Create vouchers' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.selectOptions(await within(dialog).findByLabelText('Plan'), 'Hourly');
+    await user.clear(within(dialog).getByLabelText('How many'));
+    await user.type(within(dialog).getByLabelText('How many'), '3');
+    await user.click(within(dialog).getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText('3 vouchers created')).toBeInTheDocument();
+    const codes = screen.getAllByText(/^[A-HJ-NP-Z2-9]{8}$/);
+    expect(codes.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('saves MTN credentials without ever showing the secrets again', async () => {
+    const t = await makeTenant(backend.app, 'ui-settings');
+    const user = userEvent.setup();
+    await signIn(user, 'ui-settings', t.email);
+    await user.click(await screen.findByRole('link', { name: 'Settings' }));
+    expect(await screen.findByText(/Not connected yet/)).toBeInTheDocument();
+    await user.type(screen.getByLabelText('Subscription key'), 'sub-key-123456');
+    await user.type(screen.getByLabelText('API user'), 'api-user-1234');
+    await user.type(screen.getByLabelText('API key'), 'super-secret-api-key');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText('Connected')).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('super-secret-api-key');
+    expect(document.body.textContent).not.toContain('sub-key-123456');
+  });
+});
+
+describe('different roles see different things', () => {
+  it('gives the investor (viewer) role only the totals, with no customer pages', async () => {
+    const t = await makeTenant(backend.app, 'ui-viewer');
+    const api = client(backend.app, { token: await login(backend.app, 'ui-viewer', t.email) });
+    await api.post('/v1/staff', { email: 'inv@ui-viewer.test', name: 'Investor', role: 'viewer', password: 'a-long-password-1' });
+    await api.post('/v1/customers', { phone: '0772500099', name: 'Secret Person' });
+
+    const user = userEvent.setup();
+    await signIn(user, 'ui-viewer', 'inv@ui-viewer.test', 'a-long-password-1');
+    expect(await screen.findByRole('heading', { name: 'Overview' })).toBeInTheDocument();
+    expect(await screen.findByText('Total subscribers')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Customers' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Settings' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Team' })).not.toBeInTheDocument();
+    expect(screen.getByText('Read-only view')).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('Secret Person');
+    expect(document.body.textContent).not.toContain('0772 500 099');
+  });
+
+  it('lets an agent sell vouchers but not see customers', async () => {
+    const t = await makeTenant(backend.app, 'ui-agent');
+    const api = client(backend.app, { token: await login(backend.app, 'ui-agent', t.email) });
+    await api.post('/v1/staff', { email: 'ag@ui-agent.test', name: 'Agent', role: 'agent', password: 'a-long-password-1' });
+    const user = userEvent.setup();
+    await signIn(user, 'ui-agent', 'ag@ui-agent.test', 'a-long-password-1');
+    expect(await screen.findByRole('link', { name: 'Vouchers' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Customers' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Payments' })).not.toBeInTheDocument();
+    // Agents can read plans but not change them.
+    await user.click(screen.getByRole('link', { name: 'Plans' }));
+    await screen.findByRole('heading', { name: 'Plans' });
+    expect(screen.queryByRole('button', { name: 'New plan' })).not.toBeInTheDocument();
+  });
+});

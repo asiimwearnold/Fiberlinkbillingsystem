@@ -1,0 +1,55 @@
+import type { Queryable } from '../db.js';
+import { badRequest, notFound } from './errors.js';
+import { normalizePhone, randomDigits } from './util.js';
+import { syncCustomerAccess } from './subscriptions.js';
+
+export interface CustomerRow {
+  id: string;
+  tenant_id: string;
+  phone: string;
+  name: string | null;
+  hotspot_password: string;
+  created_at: Date;
+}
+
+/** Customer without the hotspot password, safe to return from list and read endpoints. */
+export const publicCustomer = (c: CustomerRow) => ({
+  id: c.id,
+  phone: c.phone,
+  name: c.name,
+  createdAt: c.created_at,
+});
+
+export async function findOrCreateCustomer(
+  q: Queryable,
+  tenantId: string,
+  phoneInput: string,
+  name?: string | null,
+): Promise<{ customer: CustomerRow; created: boolean }> {
+  const phone = normalizePhone(phoneInput);
+  if (!phone) throw badRequest('invalid_phone', 'Enter a valid Uganda mobile number');
+  const found = await q.query<CustomerRow>('select * from customers where tenant_id = $1 and phone = $2', [
+    tenantId,
+    phone,
+  ]);
+  if (found.rows[0]) return { customer: found.rows[0], created: false };
+  const ins = await q.query<CustomerRow>(
+    `insert into customers (tenant_id, phone, name, hotspot_password) values ($1, $2, $3, $4) returning *`,
+    [tenantId, phone, name ?? null, randomDigits(6)],
+  );
+  return { customer: ins.rows[0]!, created: true };
+}
+
+export async function getCustomer(q: Queryable, tenantId: string, id: string): Promise<CustomerRow> {
+  const r = await q.query<CustomerRow>('select * from customers where id = $1 and tenant_id = $2', [id, tenantId]);
+  if (!r.rows[0]) throw notFound('Customer');
+  return r.rows[0];
+}
+
+export async function resetHotspotPassword(q: Queryable, tenantId: string, id: string): Promise<string> {
+  await getCustomer(q, tenantId, id);
+  const password = randomDigits(6);
+  await q.query('update customers set hotspot_password = $1 where id = $2 and tenant_id = $3', [password, id, tenantId]);
+  await syncCustomerAccess(q, id);
+  return password;
+}

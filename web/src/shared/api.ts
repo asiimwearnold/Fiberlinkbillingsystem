@@ -1,0 +1,68 @@
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: string,
+    message: string,
+    public readonly details?: unknown,
+  ) {
+    super(message);
+  }
+}
+
+export interface ApiOptions {
+  getToken: () => string | null;
+  /** Called when the server says the saved login is no longer valid. */
+  onUnauthorized?: () => void;
+  /** Replaced in tests. */
+  fetchImpl?: typeof fetch;
+}
+
+export function createApi(opts: ApiOptions) {
+  async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    const token = opts.getToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+    let res: Response;
+    try {
+      res = await (opts.fetchImpl ?? fetch)(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    } catch {
+      throw new ApiError(0, 'network', 'Could not reach the server. Check your connection and try again.');
+    }
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    if (!res.ok) {
+      if (res.status === 401 && token) opts.onUnauthorized?.();
+      const e = json?.error;
+      throw new ApiError(res.status, e?.code ?? 'error', e?.message ?? `Something went wrong (${res.status})`, e?.details);
+    }
+    return json as T;
+  }
+  return {
+    get: <T,>(url: string) => request<T>('GET', url),
+    post: <T,>(url: string, body: unknown = {}) => request<T>('POST', url, body),
+    put: <T,>(url: string, body: unknown) => request<T>('PUT', url, body),
+    patch: <T,>(url: string, body: unknown) => request<T>('PATCH', url, body),
+    del: <T,>(url: string) => request<T>('DELETE', url),
+  };
+}
+
+export type Api = ReturnType<typeof createApi>;
+
+/** Turns an error into a sentence a person can act on. */
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.code === 'validation_error' && Array.isArray(err.details) && err.details.length) {
+      const d = err.details[0] as { path?: string; message?: string };
+      return d.path ? `${d.path}: ${d.message}` : String(d.message);
+    }
+    return err.message;
+  }
+  return err instanceof Error ? err.message : 'Something went wrong';
+}

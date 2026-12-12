@@ -1,0 +1,203 @@
+import { useState, type FormEvent } from 'react';
+import { errorMessage } from '../../shared/api';
+import { dataLabel, formatDuration, formatMoney, speedLabel } from '../../shared/format';
+import { Async, Badge, Button, Card, Empty, Modal, SelectField, TextField, useAsync, useToast } from '../../shared/ui';
+import { useAuth } from '../auth';
+
+export interface PlanRow {
+  id: string;
+  name: string;
+  price: number;
+  currency: string;
+  durationMinutes: number;
+  rateLimit: string | null;
+  dataCapMb: number | null;
+  sharedUsers: number;
+  maxFreePerCustomer: number | null;
+  active: boolean;
+}
+
+const speedToRate = (mbps: string) => (mbps.trim() ? `${Number(mbps)}M/${Number(mbps)}M` : null);
+const rateToSpeed = (rate: string | null) => {
+  const m = rate ? /^(\d+)M\/\1M$/.exec(rate) : null;
+  return m ? m[1]! : '';
+};
+
+export function Plans() {
+  const { api, can } = useAuth();
+  const toast = useToast();
+  const list = useAsync(() => api.get<{ plans: PlanRow[] }>('/v1/plans?all=true'), []);
+  const [editing, setEditing] = useState<PlanRow | 'new' | null>(null);
+  const canWrite = can('plans:write');
+
+  async function setActive(p: PlanRow, active: boolean) {
+    try {
+      await api.patch(`/v1/plans/${p.id}`, { active });
+      toast(active ? 'Plan is on sale again' : 'Plan taken off sale');
+      list.reload();
+    } catch (err) {
+      toast(errorMessage(err), 'bad');
+    }
+  }
+
+  return (
+    <>
+      <div className="page-head">
+        <h1>Plans</h1>
+        {canWrite ? <Button onClick={() => setEditing('new')}>New plan</Button> : null}
+      </div>
+      <Card>
+        <Async state={list}>
+          {(d) =>
+            d.plans.length === 0 ? (
+              <Empty title="No plans yet">{canWrite ? 'Create your first plan, for example a free 30-minute trial or a daily plan.' : 'The owner has not created any plans yet.'}</Empty>
+            ) : (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Plan</th>
+                      <th className="num">Price</th>
+                      <th>Lasts</th>
+                      <th>Speed</th>
+                      <th>Data</th>
+                      <th>Status</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {d.plans.map((p) => (
+                      <tr key={p.id}>
+                        <td>
+                          <strong>{p.name}</strong>
+                          {p.price === 0 && p.maxFreePerCustomer ? <div className="muted">Free, {p.maxFreePerCustomer}x per customer</div> : null}
+                        </td>
+                        <td className="num">{p.price === 0 ? 'Free' : formatMoney(p.price, p.currency)}</td>
+                        <td>{formatDuration(p.durationMinutes)}</td>
+                        <td>{speedLabel(p.rateLimit) ?? 'Full speed'}</td>
+                        <td>{dataLabel(p.dataCapMb)}</td>
+                        <td>{p.active ? <Badge tone="good">On sale</Badge> : <Badge>Off sale</Badge>}</td>
+                        <td className="num">
+                          {canWrite ? (
+                            <span className="actions" style={{ margin: 0, justifyContent: 'flex-end' }}>
+                              <Button variant="secondary" className="btn-small" onClick={() => setEditing(p)}>
+                                Edit
+                              </Button>
+                              <Button variant="secondary" className="btn-small" onClick={() => setActive(p, !p.active)}>
+                                {p.active ? 'Take off sale' : 'Put on sale'}
+                              </Button>
+                            </span>
+                          ) : null}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          }
+        </Async>
+      </Card>
+      {editing ? (
+        <PlanForm
+          plan={editing === 'new' ? null : editing}
+          onClose={(saved) => {
+            setEditing(null);
+            if (saved) list.reload();
+          }}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function PlanForm({ plan, onClose }: { plan: PlanRow | null; onClose: (saved: boolean) => void }) {
+  const { api } = useAuth();
+  const toast = useToast();
+  const [name, setName] = useState(plan?.name ?? '');
+  const [price, setPrice] = useState(String(plan?.price ?? ''));
+  const [amount, setAmount] = useState('1');
+  const [unit, setUnit] = useState<'minutes' | 'hours' | 'days'>('days');
+  const [speed, setSpeed] = useState(rateToSpeed(plan?.rateLimit ?? null));
+  const [dataCap, setDataCap] = useState('');
+  const [devices, setDevices] = useState('1');
+  const [freeLimit, setFreeLimit] = useState('1');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const isNew = plan === null;
+  const isFree = price.trim() === '0';
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      if (isNew) {
+        const mult = unit === 'minutes' ? 1 : unit === 'hours' ? 60 : 1440;
+        await api.post('/v1/plans', {
+          name: name.trim(),
+          price: Number(price),
+          durationMinutes: Math.round(Number(amount) * mult),
+          rateLimit: speedToRate(speed),
+          dataCapMb: dataCap.trim() ? Number(dataCap) : null,
+          sharedUsers: Number(devices) || 1,
+          ...(isFree && freeLimit.trim() ? { maxFreePerCustomer: Number(freeLimit) } : {}),
+        });
+        toast('Plan created');
+      } else {
+        await api.patch(`/v1/plans/${plan.id}`, { name: name.trim(), price: Number(price), rateLimit: speedToRate(speed) });
+        toast('Plan saved');
+      }
+      onClose(true);
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal title={isNew ? 'New plan' : 'Edit plan'} onClose={() => onClose(false)}>
+      <form onSubmit={submit}>
+        {error ? (
+          <div className="note note-bad" role="alert">
+            {error}
+          </div>
+        ) : null}
+        <TextField label="Plan name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Daily 2 Mbps" required />
+        <TextField label="Price (UGX)" hint="Enter 0 for a free plan" type="number" min={0} step={1} value={price} onChange={(e) => setPrice(e.target.value)} required />
+        {isNew ? (
+          <div className="row">
+            <TextField label="Lasts" type="number" min={1} value={amount} onChange={(e) => setAmount(e.target.value)} required />
+            <SelectField label="Unit" value={unit} onChange={(e) => setUnit(e.target.value as typeof unit)}>
+              <option value="minutes">minutes</option>
+              <option value="hours">hours</option>
+              <option value="days">days</option>
+            </SelectField>
+          </div>
+        ) : (
+          <p className="field-hint" style={{ marginBottom: 14 }}>
+            The length of a plan cannot be changed after it is created. Create a new plan instead.
+          </p>
+        )}
+        <TextField label="Speed (Mbps)" hint="Leave empty for full speed" type="number" min={1} value={speed} onChange={(e) => setSpeed(e.target.value)} />
+        {isNew ? (
+          <>
+            <TextField label="Data limit (MB)" hint="Leave empty for unlimited. The most that can be enforced is 4000 MB." type="number" min={1} max={4000} value={dataCap} onChange={(e) => setDataCap(e.target.value)} />
+            <TextField label="Devices at the same time" type="number" min={1} max={10} value={devices} onChange={(e) => setDevices(e.target.value)} />
+            {isFree ? (
+              <TextField label="Times each customer can use this free plan" hint="Leave empty for no limit" type="number" min={1} value={freeLimit} onChange={(e) => setFreeLimit(e.target.value)} />
+            ) : null}
+          </>
+        ) : null}
+        <div className="actions">
+          <Button type="submit" loading={busy}>
+            {isNew ? 'Create plan' : 'Save'}
+          </Button>
+          <Button variant="secondary" onClick={() => onClose(false)}>
+            Cancel
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}

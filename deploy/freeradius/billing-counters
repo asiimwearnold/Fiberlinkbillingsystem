@@ -1,0 +1,14 @@
+# Managed by deploy/install-platform.sh.
+# Data cap per subscription: counts only sessions that started after the customer's
+# current subscription began (app_radius_windows), so a renewal starts a fresh allowance.
+# Caps above about 4 GB cannot be enforced because the router limit is a 32-bit number.
+sqlcounter billing_data {
+	sql_module_instance = sql
+	dialect = "postgresql"
+	counter_name = Billing-Data-Used
+	check_name = Billing-Data-Cap
+	reply_name = Mikrotik-Total-Limit
+	key = User-Name
+	reset = never
+	query = "SELECT COALESCE(SUM(r.acctinputoctets + r.acctoutputoctets), 0)::bigint FROM radacct r JOIN app_radius_windows w ON w.username = r.username WHERE r.username = '%{${key}}' AND r.acctstarttime >= w.starts_at"
+}

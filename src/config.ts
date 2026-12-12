@@ -1,0 +1,62 @@
+import { parseSecretsKey } from './domain/secrets.js';
+
+export interface SmsConfig {
+  provider: 'console' | 'africastalking';
+  username?: string;
+  apiKey?: string;
+  senderId?: string;
+  sandbox?: boolean;
+}
+
+export interface Config {
+  databaseUrl: string;
+  jwtSecret: string;
+  platformAdminToken: string;
+  /** Base64 of 32 random bytes; encrypts payment provider credentials stored in the database. */
+  secretsKey: string;
+  /** Public https address of this API, used to build payment callback URLs. */
+  publicBaseUrl: string | null;
+  sms: SmsConfig;
+  port: number;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const problems: string[] = [];
+  const databaseUrl = env.DATABASE_URL ?? '';
+  const jwtSecret = env.JWT_SECRET ?? '';
+  const platformAdminToken = env.PLATFORM_ADMIN_TOKEN ?? '';
+  const secretsKey = env.SECRETS_KEY ?? '';
+  if (!databaseUrl) problems.push('DATABASE_URL is required');
+  if (jwtSecret.length < 32) problems.push('JWT_SECRET must be at least 32 characters');
+  if (platformAdminToken.length < 24) problems.push('PLATFORM_ADMIN_TOKEN must be at least 24 characters');
+  try {
+    parseSecretsKey(secretsKey);
+  } catch (e) {
+    problems.push((e as Error).message);
+  }
+
+  const provider = (env.SMS_PROVIDER ?? 'console') as SmsConfig['provider'];
+  if (provider !== 'console' && provider !== 'africastalking') problems.push('SMS_PROVIDER must be console or africastalking');
+  if (provider === 'africastalking' && (!env.AT_USERNAME || !env.AT_API_KEY)) {
+    problems.push('AT_USERNAME and AT_API_KEY are required when SMS_PROVIDER=africastalking');
+  }
+  const publicBaseUrl = env.PUBLIC_BASE_URL ? env.PUBLIC_BASE_URL.replace(/\/+$/, '') : null;
+  if (publicBaseUrl && !publicBaseUrl.startsWith('https://')) problems.push('PUBLIC_BASE_URL must start with https://');
+
+  if (problems.length) throw new Error('Invalid configuration: ' + problems.join('; '));
+  return {
+    databaseUrl,
+    jwtSecret,
+    platformAdminToken,
+    secretsKey,
+    publicBaseUrl,
+    sms: {
+      provider,
+      username: env.AT_USERNAME,
+      apiKey: env.AT_API_KEY,
+      senderId: env.AT_SENDER_ID,
+      sandbox: env.AT_SANDBOX === 'true',
+    },
+    port: Number(env.PORT ?? 3000),
+  };
+}
