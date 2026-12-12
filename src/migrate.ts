@@ -1,11 +1,8 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { Db } from './db.js';
 
-// import.meta.dirname needs Node 20.11 or newer; the fallback covers older runtimes.
-const HERE = import.meta.dirname ?? fileURLToPath(new URL('.', import.meta.url));
-const MIGRATIONS_DIR = join(HERE, '..', 'migrations');
+const MIGRATIONS_DIR = join(process.env.LAMBDA_TASK_ROOT ?? process.cwd(), 'migrations');
 
 /** Applies every migrations/*.sql file that has not been applied yet, in name order. */
 export async function migrate(db: Db): Promise<string[]> {
