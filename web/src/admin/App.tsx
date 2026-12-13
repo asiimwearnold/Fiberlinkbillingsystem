@@ -77,9 +77,6 @@ function Shell() {
             <strong>{me.role === 'viewer' ? 'Read-only view' : `Signed in as ${me.role}`}</strong>
             <span>{me.tenant.slug}</span>
           </div>
-          <Button variant="ghost" className="signout-button" onClick={signOut}>
-            Sign out
-          </Button>
         </div>
       </aside>
       <main className="main">
@@ -88,7 +85,12 @@ function Shell() {
             <span className="topbar-kicker">OPERATIONS</span>
             <strong>{current?.label ?? 'Dashboard'}</strong>
           </div>
-          <span className="tenant-chip">{me.tenant.name}</span>
+          <div className="topbar-actions">
+            <span className="tenant-chip" title={me.tenant.name}>{me.tenant.name}</span>
+            <Button variant="ghost" className="topbar-signout" onClick={signOut}>
+              Sign out
+            </Button>
+          </div>
         </header>
         <div className="main-content">
           {Page ? (

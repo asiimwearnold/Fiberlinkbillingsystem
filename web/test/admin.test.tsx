@@ -53,9 +53,52 @@ describe('dashboard sign-in', () => {
     expect(await screen.findByText('Waiting for FreeRADIUS accounting')).toBeInTheDocument();
     expect(screen.getByText(/appears here automatically after its first customer accounting record/i)).toBeInTheDocument();
   });
+
+  it('shows a role-aware first-run checklist for a new operator', async () => {
+    const t = await makeTenant(backend.app, 'ui-start');
+    const user = userEvent.setup();
+    await signIn(user, 'ui-start', t.email);
+
+    expect(await screen.findByRole('heading', { name: 'Get started' })).toBeInTheDocument();
+    expect(await screen.findByText('Create your first plan')).toBeInTheDocument();
+    expect(await screen.findByText('Add your first customer')).toBeInTheDocument();
+    expect(await screen.findByText('Connect FreeRADIUS accounting')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Open plans' })).toHaveAttribute('href', '/admin/plans');
+  });
 });
 
 describe('running the business from the dashboard', () => {
+  it('offers 30, 90, and 365-day terms when creating a plan', async () => {
+    const t = await makeTenant(backend.app, 'ui-duration');
+    const user = userEvent.setup();
+    await signIn(user, 'ui-duration', t.email);
+    await user.click(await screen.findByRole('link', { name: 'Plans' }));
+    await screen.findByRole('heading', { name: 'Plans' });
+    await user.click(screen.getByRole('button', { name: 'New plan' }));
+    const dialog = await screen.findByRole('dialog');
+    const amount = within(dialog).getByLabelText('Lasts');
+    const unit = within(dialog).getByLabelText('Unit');
+
+    for (const [label, days] of [
+      ['1 month · 30 days', 30],
+      ['3 months · 90 days', 90],
+      ['1 year · 365 days', 365],
+    ]) {
+      await user.click(within(dialog).getByRole('button', { name: label }));
+      expect(amount).toHaveValue(days);
+      expect(unit).toHaveValue('days');
+    }
+
+    await user.type(within(dialog).getByLabelText('Plan name'), 'Annual');
+    await user.type(within(dialog).getByLabelText('Price (UGX)'), '120000');
+    await user.click(within(dialog).getByRole('button', { name: 'Create plan' }));
+    const stored = await backend.db.query<{ duration_minutes: number }>(
+      'select duration_minutes from plans where tenant_id = $1 and name = $2',
+      [t.tenantId, 'Annual'],
+    );
+    expect(stored.rows[0]?.duration_minutes).toBe(365 * 24 * 60);
+  });
+
   it('creates a plan, adds a customer, gives them the plan, and shows it in the list', async () => {
     const t = await makeTenant(backend.app, 'ui-biz');
     const user = userEvent.setup();
@@ -93,6 +136,9 @@ describe('running the business from the dashboard', () => {
     await user.click(row);
     const detail = await screen.findByRole('dialog');
     await within(detail).findByText('Give a plan');
+    await user.type(within(detail).getByLabelText('Account ID'), 'fiber500001');
+    await user.click(within(detail).getByRole('button', { name: 'Save account ID' }));
+    await waitFor(() => expect(within(detail).getByLabelText('Account ID')).toHaveValue('fiber500001'));
     await user.selectOptions(await within(detail).findByLabelText('Plan'), 'Daily 2 Mbps');
     await user.click(within(detail).getByRole('button', { name: 'Give plan' }));
     expect(await within(detail).findByText('active')).toBeInTheDocument();
@@ -100,6 +146,7 @@ describe('running the business from the dashboard', () => {
     // Closing the detail refreshes the list, which now shows their plan.
     await user.click(within(detail).getByRole('button', { name: 'Close' }));
     await waitFor(() => expect(screen.getByText('Daily 2 Mbps')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('fiber500001')).toBeInTheDocument());
 
     // The overview reflects it.
     await user.click(screen.getByRole('link', { name: 'Overview' }));
@@ -155,6 +202,7 @@ describe('different roles see different things', () => {
     expect(screen.queryByRole('link', { name: 'Customers' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Settings' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Team' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Get started' })).not.toBeInTheDocument();
     expect(screen.getByText('Read-only view')).toBeInTheDocument();
     expect(document.body.textContent).not.toContain('Secret Person');
     expect(document.body.textContent).not.toContain('0772 500 099');

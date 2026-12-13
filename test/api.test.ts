@@ -322,7 +322,7 @@ describe('payments', () => {
     const paymentId = await createPendingPayment(db, o.tenantId, c.id, planId, 'mtn_momo');
     const first = await settlePayment(db, paymentId, { providerRef: 'ref-1', raw: { status: 'SUCCESSFUL' } });
     const second = await settlePayment(db, paymentId);
-    expect(second.id).toBe(first.id);
+    expect(second?.id).toBe(first?.id);
 
     const subs = await db.query('select 1 from subscriptions where customer_id = $1', [c.id]);
     expect(subs.rowCount).toBe(1);

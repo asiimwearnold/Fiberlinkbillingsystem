@@ -1,6 +1,7 @@
 import type { Db, Queryable } from '../db.js';
 import { conflict, notFound } from './errors.js';
 import { activatePlan, type SubscriptionRow } from './subscriptions.js';
+import { randomVoucherCode } from './util.js';
 
 export async function createPendingPayment(
   q: Queryable,
@@ -9,6 +10,8 @@ export async function createPendingPayment(
   planId: string,
   provider: string,
   providerRef: string | null = null,
+  guestCheckout = false,
+  accountCheckout = false,
 ) {
   const plan = await q.query<{ price: number; currency: string; active: boolean }>(
     'select price, currency, active from plans where id = $1 and tenant_id = $2',
@@ -18,23 +21,48 @@ export async function createPendingPayment(
   const cust = await q.query('select 1 from customers where id = $1 and tenant_id = $2', [customerId, tenantId]);
   if (!cust.rows[0]) throw notFound('Customer');
   const r = await q.query<{ id: string }>(
-    `insert into payments (tenant_id, customer_id, plan_id, provider, provider_ref, amount, currency)
-     values ($1, $2, $3, $4, $5, $6, $7) returning id`,
-    [tenantId, customerId, planId, provider, providerRef, plan.rows[0].price, plan.rows[0].currency],
+    `insert into payments (tenant_id, customer_id, plan_id, provider, provider_ref, amount, currency, guest_checkout, account_checkout)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning id`,
+    [tenantId, customerId, planId, provider, providerRef, plan.rows[0].price, plan.rows[0].currency, guestCheckout, accountCheckout],
   );
   return r.rows[0]!.id;
 }
 
+async function ensurePaymentVoucher(q: Queryable, tenantId: string, planId: string, paymentId: string) {
+  const existing = await q.query<{ id: string; code: string }>(
+    'select id, code from vouchers where payment_id = $1',
+    [paymentId],
+  );
+  if (existing.rows[0]) return existing.rows[0];
+
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const code = randomVoucherCode(12);
+    const inserted = await q.query<{ id: string; code: string }>(
+      `insert into vouchers (tenant_id, batch_id, plan_id, code, payment_id)
+       values ($1, null, $2, $3, $4)
+       on conflict do nothing returning id, code`,
+      [tenantId, planId, code, paymentId],
+    );
+    if (inserted.rows[0]) return inserted.rows[0];
+    const raced = await q.query<{ id: string; code: string }>(
+      'select id, code from vouchers where payment_id = $1',
+      [paymentId],
+    );
+    if (raced.rows[0]) return raced.rows[0];
+  }
+  throw new Error('Could not generate a unique guest voucher code');
+}
+
 /**
- * Marks a payment succeeded and grants the plan, atomically. Safe to call more
- * than once for the same payment: later calls return the original subscription.
+ * Marks a payment succeeded and grants its access, atomically. Guest payments
+ * issue a voucher; subscriber-account payments activate the plan directly.
  * Callers must have confirmed the payment with the provider first.
  */
 export async function settlePayment(
   db: Db,
   paymentId: string,
   opts: { providerRef?: string; raw?: unknown } = {},
-): Promise<SubscriptionRow> {
+): Promise<SubscriptionRow | null> {
   return db.tx(async (q) => {
     const p = await q.query<{
       id: string;
@@ -42,7 +70,8 @@ export async function settlePayment(
       customer_id: string;
       plan_id: string;
       status: string;
-    }>('select id, tenant_id, customer_id, plan_id, status from payments where id = $1 for update', [paymentId]);
+      guest_checkout: boolean;
+    }>('select id, tenant_id, customer_id, plan_id, status, guest_checkout from payments where id = $1 for update', [paymentId]);
     const payment = p.rows[0];
     if (!payment) throw notFound('Payment');
     if (payment.status === 'failed') throw conflict('payment_failed', 'This payment already failed');
@@ -52,12 +81,19 @@ export async function settlePayment(
     ])).rows[0]!;
 
     if (payment.status === 'pending' || payment.status === 'review') {
+      if (payment.guest_checkout) {
+        await ensurePaymentVoucher(q, payment.tenant_id, payment.plan_id, payment.id);
+      }
       await q.query(
         `update payments set status = 'succeeded', completed_at = now(),
                 provider_ref = coalesce($2, provider_ref), raw = coalesce($3::jsonb, raw)
           where id = $1`,
         [paymentId, opts.providerRef ?? null, opts.raw === undefined ? null : JSON.stringify(opts.raw)],
       );
+    }
+    if (payment.guest_checkout) {
+      await ensurePaymentVoucher(q, payment.tenant_id, payment.plan_id, payment.id);
+      return null;
     }
     return activatePlan(q, tenant, payment.customer_id, payment.plan_id, { source: 'payment', paymentId });
   });

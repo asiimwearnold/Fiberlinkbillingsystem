@@ -1,6 +1,6 @@
 import type { Db, Queryable } from '../db.js';
 import { badRequest, conflict, notFound } from './errors.js';
-import { radiusUsername, removeRadiusAccess, writeRadiusAccess } from './radius.js';
+import { radiusUsername, radiusVoucherUsername, removeRadiusAccess, writeRadiusAccess } from './radius.js';
 
 export interface SubscriptionRow {
   id: string;
@@ -28,6 +28,7 @@ export interface ActivateOptions {
   source: SubscriptionRow['source'];
   paymentId?: string;
   voucherId?: string;
+  allowInactivePlan?: boolean;
   now?: Date;
 }
 
@@ -63,7 +64,7 @@ export async function activatePlan(
   const planRes = await q.query<PlanRow>('select * from plans where id = $1 and tenant_id = $2', [planId, tenant.id]);
   const plan = planRes.rows[0];
   if (!plan) throw notFound('Plan');
-  if (!plan.active) throw badRequest('plan_inactive', 'This plan is not available');
+  if (!plan.active && !opts.allowInactivePlan) throw badRequest('plan_inactive', 'This plan is not available');
 
   if (plan.price === 0 && plan.max_free_per_customer != null) {
     const used = await q.query<{ n: number }>(
@@ -111,7 +112,17 @@ export async function syncCustomerAccess(q: Queryable, customerId: string): Prom
   );
   const customer = c.rows[0];
   if (!customer) return;
-  const username = radiusUsername(customer.slug, customer.phone);
+  const phoneUsername = radiusUsername(customer.slug, customer.phone);
+  const guestVouchers = await q.query<{ code: string }>(
+    `select v.code from vouchers v
+       join subscriptions s on s.voucher_id = v.id
+      where s.customer_id = $1 and v.payment_id is not null`,
+    [customerId],
+  );
+  for (const voucher of guestVouchers.rows) {
+    await removeRadiusAccess(q, radiusVoucherUsername(customer.slug, voucher.code));
+  }
+  await removeRadiusAccess(q, phoneUsername);
 
   const a = await q.query<{
     starts_at: Date;
@@ -119,20 +130,24 @@ export async function syncCustomerAccess(q: Queryable, customerId: string): Prom
     rate_limit: string | null;
     data_cap_mb: number | null;
     shared_users: number;
+    voucher_code: string | null;
+    payment_voucher: boolean;
   }>(
-    `select s.starts_at, s.expires_at, p.rate_limit, p.data_cap_mb, p.shared_users
+    `select s.starts_at, s.expires_at, p.rate_limit, p.data_cap_mb, p.shared_users,
+            v.code as voucher_code, (v.payment_id is not null) as payment_voucher
        from subscriptions s join plans p on p.id = s.plan_id
+       left join vouchers v on v.id = s.voucher_id
       where s.customer_id = $1 and s.status = 'active'`,
     [customerId],
   );
   const active = a.rows[0];
-  if (!active) {
-    await removeRadiusAccess(q, username);
-    return;
-  }
+  if (!active) return;
+  const username = active.payment_voucher && active.voucher_code
+    ? radiusVoucherUsername(customer.slug, active.voucher_code)
+    : phoneUsername;
   await writeRadiusAccess(q, {
     username,
-    password: customer.hotspot_password,
+    password: active.payment_voucher && active.voucher_code ? active.voucher_code : customer.hotspot_password,
     startsAt: new Date(active.starts_at),
     expiresAt: new Date(active.expires_at),
     rateLimit: active.rate_limit,

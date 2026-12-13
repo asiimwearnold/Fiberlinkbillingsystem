@@ -4,6 +4,7 @@ import { formatRadiusDate } from './util.js';
 /** Realm appended to every hotspot username so operators never collide. Must contain a dot. */
 export const radiusRealm = (tenantSlug: string) => `${tenantSlug}.wifi`;
 export const radiusUsername = (tenantSlug: string, phone: string) => `${phone}@${radiusRealm(tenantSlug)}`;
+export const radiusVoucherUsername = (tenantSlug: string, code: string) => `${code}@${radiusRealm(tenantSlug)}`;
 
 export interface RadiusAccess {
   username: string;

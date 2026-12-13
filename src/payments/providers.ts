@@ -34,7 +34,9 @@ export async function loadProvider(
   key: Buffer,
   tenantId: string,
   fetchImpl?: typeof fetch,
+  provider = MTN_MOMO,
 ): Promise<PaymentProvider | null> {
-  const cfg = await readProviderConfig<MomoConfig>(q, key, tenantId, MTN_MOMO);
+  if (provider !== MTN_MOMO) return null;
+  const cfg = await readProviderConfig<MomoConfig>(q, key, tenantId, provider);
   return cfg ? new MtnMomoProvider(cfg, fetchImpl) : null;
 }

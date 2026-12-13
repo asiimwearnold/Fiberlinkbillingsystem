@@ -70,6 +70,51 @@ describe('customer portal', () => {
     document.body.innerHTML = '';
   });
 
+  it('lets a guest buy with MTN and redeem the one-time voucher without requesting an OTP', async () => {
+    const o = await operator('p-guest', { momo: true });
+    await o.api.post('/v1/plans', { name: 'Daily', price: 1000, durationMinutes: 1440 });
+    const user = userEvent.setup();
+    open(o.slug);
+
+    await user.click(await screen.findByRole('button', { name: 'Buy without an account' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText('Mobile number'), '0772600042');
+    expect(within(dialog).getByLabelText('Pay with')).toHaveValue('mtn_momo');
+    await user.click(within(dialog).getByRole('button', { name: 'Send payment request' }));
+
+    expect(await screen.findByText('Approve the payment on your phone')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Code')).not.toBeInTheDocument();
+    backend.momo.update(backend.momo.lastReference(), { status: 'SUCCESSFUL' });
+    expect(await screen.findByText(/Your voucher has been sent to 0772 600 042/)).toBeInTheDocument();
+    expect(backend.sms.sent[backend.sms.sent.length - 1]?.phone).toBe('256772600042');
+    const code = /Voucher: ([A-HJ-NP-Z2-9]{12})/.exec(backend.sms.sent[backend.sms.sent.length - 1]!.message)?.[1];
+    expect(code).toBeDefined();
+    await user.click(within(dialog).getByText('Close', { selector: 'button' }));
+    await user.type(await screen.findByLabelText('Voucher code'), code!);
+    await user.click(screen.getByRole('button', { name: 'Activate voucher' }));
+    expect(await screen.findByText(/Voucher activated.*enter the voucher code as both your hotspot username and password/i)).toBeInTheDocument();
+  });
+
+  it('offers 30-day and longer plans through subscriber ID checkout', async () => {
+    const o = await operator('p-account-plan', { momo: true });
+    await o.api.post('/v1/plans', { name: 'Monthly', price: 25000, durationMinutes: 30 * 24 * 60 });
+    await o.api.post('/v1/customers', { phone: '0772600043', accountId: 'fiber45723' });
+    const user = userEvent.setup();
+    open(o.slug);
+
+    await user.click(await screen.findByRole('button', { name: 'Pay with subscriber ID' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText('Subscriber account ID'), 'fiber45723');
+    await user.type(within(dialog).getByLabelText('Payer mobile number'), '0772600044');
+    await user.click(within(dialog).getByRole('button', { name: 'Send payment request' }));
+
+    expect(await screen.findByText('Approve the payment on your phone')).toBeInTheDocument();
+    const request = backend.momo.calls.filter((call) => call.url.endsWith('/collection/v1_0/requesttopay')).at(-1);
+    expect(request?.body.payer.partyId).toBe('256772600044');
+    backend.momo.update(backend.momo.lastReference(), { status: 'SUCCESSFUL' });
+    expect(await screen.findByText(/plan is active or queued on the subscriber account/i)).toBeInTheDocument();
+  });
+
   it('rejects a wrong code with a plain message', async () => {
     const o = await operator('p-wrongcode');
     const user = userEvent.setup();

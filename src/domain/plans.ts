@@ -21,6 +21,7 @@ const toApi = (p: any) => ({
   dataCapMb: p.data_cap_mb,
   sharedUsers: p.shared_users,
   maxFreePerCustomer: p.max_free_per_customer,
+  accountRequired: p.price > 0 && p.duration_minutes >= 30 * 24 * 60,
   active: p.active,
   createdAt: p.created_at,
 });

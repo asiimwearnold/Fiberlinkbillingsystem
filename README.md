@@ -4,20 +4,20 @@ Multi-tenant billing core for WiFi hotspot operators, as described in the bluepr
 
 **1A (foundation):** operators, team roles, API keys, plans, customers, subscriptions, vouchers, payment settlement, an audit log, and the logic that turns a purchase into FreeRADIUS access.
 
-**1B:** MTN MoMo payments, the customer portal API with SMS phone verification, per-operator encrypted payment settings, background payment confirmation, and a one-command server install with FreeRADIUS on PostgreSQL.
+**1B:** MTN MoMo payments, SMS phone verification, per-operator encrypted payment settings, background payment confirmation, and a one-command server install with FreeRADIUS on PostgreSQL.
 
 **1C (this version):** the operator dashboard at `/admin` and the customer portal at `/p/<operator>`, both served by the same server (no separate website to run).
 
 - **Dashboard:** overview with money received and plans running (the read-only investor role sees only this page), customers (search, add, give or cancel a plan, reset a WiFi password), plans, vouchers (create and print), payments (including ones held for checking), team and roles, API keys, MTN settings, and the activity log. Each person sees only the pages their role allows.
-- **Customer portal:** phone number and SMS code, the customer's WiFi login with copy buttons, plan and time left, free trials, buying with MTN Mobile Money (with the approval screen), and voucher redemption. It is built for phones: about 80 KB to download.
+- **Customer portal:** account holders can use SMS verification, free trials, plan status, and voucher redemption. Guests can buy short-term plans with MTN Mobile Money without an account or OTP; after confirmed payment, they receive a one-time voucher by SMS, redeem it on the billing page, then use that code as both hotspot username and password. Plans of 30 days or longer require an operator-assigned subscriber account ID and a payer phone number; payment activates the plan on that subscriber account. Common plan terms include 30, 90, and 365 days, with custom durations still available.
 
-**Not built yet:** Airtel Money, router and site management screens, translations (English only for now), and the PHPNuxBill importer (it needs a real export from your pilot to be written correctly).
+**Not built yet:** Airtel Money (the official developer portal requires sign-in to access its API collection; payment endpoints are not guessed), router and site management screens, translations (English only for now), and the PHPNuxBill importer (it needs a real export from your pilot to be written correctly).
 
 The dashboard is a small React app (Vite), not Next.js as first suggested. Both screens sit behind a login or a phone check and need no search-engine visibility, and a static build lets the API serve them itself: one service, no cross-site settings, nothing extra to deploy. The screens can be moved into Next.js later if you want server rendering.
 
 ## What was tested
 
-`npm test` runs 52 backend tests, and `npm run test:web` runs 22 dashboard and portal tests. All of them use a real PostgreSQL engine (PGlite, in memory), with MTN and SMS replaced by fakes. The screen tests drive the real dashboard and portal against the real API, so a button that stops matching the server's behaviour fails a test. (They found two real bugs while being written.) They cover login and roles, tenant isolation, RADIUS rows, queueing and expiry, vouchers, phone verification (including limits and lock-out), the whole MoMo purchase flow (pending, approved, declined, wrong amount, wrong order, forged callback, background settlement, provider down), encrypted settings, API keys and the audit log.
+`npm test` runs the backend suite, and `npm run test:web` runs the dashboard and portal suite. They use PGlite (in-memory PostgreSQL), with MTN and SMS replaced by fakes. Portal tests cover account-free guest checkout, payment-linked voucher SMS and single redemption, subscriber-ID purchases, and 30/90/365-day plan presets, alongside existing login, roles, vouchers, RADIUS, and payment cases.
 
 **Not tested:** the screens in a real browser (the tests use a simulated one, so layout, fonts and the strict security policy have not been seen), the production database connection (`pg`) against a live PostgreSQL server, the install script, the FreeRADIUS configuration, the real MTN and Africa's Talking services, and any MikroTik. Treat the first deployment as a pilot. The install script checks the FreeRADIUS config before starting it and stops with a clear message if anything is wrong.
 
@@ -30,7 +30,7 @@ sudo deploy/install-platform.sh add-router bakuli-hub 10.77.0.2 YOUR-SHARED-SECR
 sudo deploy/install-platform.sh status
 ```
 
-For real SMS codes also pass `SMS_PROVIDER=africastalking AT_USERNAME=... AT_API_KEY=... AT_SENDER_ID=...`. Without them, codes are only printed to the service log (`journalctl -u billing-platform`), which is fine for testing and not for customers. Later code changes: `sudo deploy/install-platform.sh update`.
+For real SMS also pass `SMS_PROVIDER=africastalking AT_USERNAME=... AT_API_KEY=... AT_SENDER_ID=...`. With `SMS_PROVIDER=console`, full SMS messages are printed to the service log (`journalctl -u billing-platform`), including guest voucher codes; use test data only. Later code changes: `sudo deploy/install-platform.sh update`.
 
 After installing, open `https://YOUR-DOMAIN/admin` for the dashboard. Customers go to `https://YOUR-DOMAIN/p/<operator name>`, for example `/p/bakuli`; put that link on a poster or the hotspot login page. The install script prints the one command that creates your first operator. Secrets are generated and saved in `/root/.billing-platform.secrets`: **back up `SECRETS_KEY` offline**, because stored payment credentials cannot be decrypted without it.
 
@@ -38,30 +38,34 @@ Run `setup-wireguard.sh` from the first bundle afterwards so RADIUS is reachable
 
 ## Run it locally
 
-Run `npm run build:web` before the first API start and after frontend changes; restart the API after rebuilding so it reloads the generated page files. `npm run dev` loads `.env` automatically. The Vite dev server is also available with `npm --prefix web run dev` while the API is running on port 3000.
+Run commands from the **billing-platform repository root** (the folder containing this `README.md` and the root `package.json`), not from `web/` or another project workspace. This project requires Node 20+ and a reachable PostgreSQL database.
 
+Copy `.env.example` to `.env`. `npm run dev` loads that file automatically. The example `DATABASE_URL` is only a placeholder: it works only if your local PostgreSQL has a `billing` user with password `change-me` and a `billing` database. Otherwise, replace it with credentials for your local PostgreSQL, or use the Supabase Session Pooler URL. PostgreSQL error `28P01` means the server rejected the username/password; check the target host and credentials rather than changing application code.
 
-Requires Node 20+ and a PostgreSQL database.
-Set `HOST=127.0.0.1` in `.env` for a localhost-only development server.
+Keep `.env` local and untracked. When connecting to a database shared with Netlify, use the same `SECRETS_KEY` configured in Netlify; changing this key makes previously encrypted payment settings unreadable. Do not copy production credentials into a local environment unless that is intentional.
+
+`npm start` runs the compiled server and does **not** load `.env` itself. For a compiled local run, use `node --env-file=.env dist/index.js`, or provide the variables through your shell. Set `HOST=127.0.0.1` in `.env` for a localhost-only development server.
 
 ```bash
 npm install
-cp .env.example .env        # fill in the three values, then load them into your shell
+cp .env.example .env        # set a real DATABASE_URL and generate the three secrets
 npm run migrate             # creates the tables (the server also does this on start)
 npm run build:web           # builds the admin and portal served by the API
-npm run build && npm start  # or: npm run dev
+npm run build && node --env-file=.env dist/index.js  # or: npm run dev
 ```
 
-(Locally you also need `SECRETS_KEY` in your environment; see `.env.example`.)
+Run `npm run build:web` before starting the API when you want it to serve the dashboard and portal, and again after frontend changes. Restart the API after rebuilding so it reloads the generated files. For frontend-only iteration, run `npm --prefix web run dev` from the repository root while the API is running on port 3000; Vite proxies `/v1` and `/portal` to that API.
 
 ## Stakeholder preview: Supabase + Netlify
 
-The project uses standard Netlify Functions, so it does not require Netlify Server or a credit-based plan. The dashboard and portal are static files; `/v1/*`, `/portal/*`, and `/healthz` are rewritten to a function that runs the existing Fastify routes with `app.inject`.
+The project uses standard Netlify Functions, so it does not require Netlify Server or a credit-based plan. The dashboard and portal are static files; `/v1/*`, `/portal/*`, and `/healthz` are rewritten to a function that runs the existing Fastify routes with `app.inject`. Netlify builds from the repository root using the command in `netlify.toml` and Node 24; it does not use the local `.env` file.
 
 1. Create a Supabase Free project and copy its PostgreSQL Session Pooler connection string.
 2. Connect this repository to Netlify. The checked-in `netlify.toml` builds the dashboard and API, publishes `web/dist`, routes the admin and portal pages, and schedules maintenance every five minutes.
 3. Add these environment variables in Netlify with the Functions scope enabled: `DATABASE_URL`, `JWT_SECRET`, `PLATFORM_ADMIN_TOKEN`, `SECRETS_KEY`, and `SMS_PROVIDER=console`. Generate the secrets using the commands in `.env.example`. Do not upload `.env` or use real payment credentials for a stakeholder preview.
-4. Leave `HOST`, `PORT`, and `WEB_ROOT` unset in Netlify. The dashboard is served as static files.
+4. Leave `HOST`, `PORT`, and `WEB_ROOT` unset in Netlify. Netlify supplies its own runtime context; the dashboard is served from the static `web/dist` publish directory. The migrations are included with the function bundle.
+
+**Keep the environments straight:** local startup reads `<repo-root>/.env`; Netlify reads its site environment settings. A local database URL such as `localhost:5432` is not reachable by a deployed Netlify function. Use the Supabase Session Pooler URL in Netlify, and use it locally only when you intentionally want both environments to access the same database. Never commit `.env` or paste secret values into logs or chat.
 
 Function instances can cold-start, and in-memory rate-limit state is per instance, so this is for a small stakeholder preview rather than production. The API applies database migrations when a function instance starts. Maintenance runs through a scheduled function every five minutes instead of relying on an in-process timer. Supabase Free projects can pause after a week without activity. Use synthetic data only; the console SMS provider does not send real codes.
 
@@ -96,31 +100,38 @@ curl -X PUT https://YOUR-DOMAIN/v1/settings/payments/mtn_momo -H "authorization:
 2. Customers use the portal endpoints below. A standalone server checks pending payments every minute; the Netlify preview checks them every five minutes through its scheduled function.
 3. `sendCallback: true` asks MTN to call `https://YOUR-DOMAIN/v1/callbacks/mtn-momo/<slug>`. It needs `PUBLIC_BASE_URL`, and in production MTN must have registered that callback host for you. Callbacks are optional.
 4. A payment whose amount, currency or order id does not match is held with status `review` (list them with `GET /v1/payments?status=review`) and grants nothing.
+5. In the public portal, a guest can buy a paid plan shorter than 30 days, approve the MTN prompt, and receive a one-time voucher by SMS. The guest enters that voucher on the billing page once to activate it, then manually logs in to the hotspot using the voucher as both username and password. The code remains valid for reconnects until the plan expires. For plans of 30 days or longer, first assign the customer a unique subscriber account ID in **Customers**. The buyer enters that ID and the payer phone number; successful payment activates the plan on the matched account. Configure Africa's Talking for real SMS. The standalone service retries failed voucher delivery every minute; the Netlify scheduled function retries every five minutes.
 
 ## Customer portal API
 
 | Endpoint | Purpose |
 |---|---|
 | `GET /portal/:slug/plans` | Plans on sale (public) |
+| `GET /portal/:slug/payment-methods` | Configured guest payment methods (public; currently MTN only) |
 | `POST /portal/:slug/otp/request` `{phone}` | Send a 6-digit code by SMS (3 per number per 15 minutes) |
 | `POST /portal/:slug/otp/verify` `{phone, code}` | Check the code (5 tries); creates the customer on first use; returns a 2-hour token |
-| `GET /portal/:slug/me` | Phone, hotspot login (phone number and password), active and queued plans |
-| `POST /portal/:slug/purchase` `{planId}` | Free plans start at once; paid plans send an MTN prompt and return a `paymentId` |
+| `GET /portal/:slug/me` | Phone, hotspot login, active and queued plans |
+| `POST /portal/:slug/purchase` `{planId}` | Free and short paid plans for signed-in accounts; plans of 30 days or longer use subscriber-account checkout |
 | `GET /portal/:slug/payments/:id` | Checks with MTN and returns `pending`, `succeeded`, `failed` or `review` |
+| `POST /portal/:slug/guest-purchase` `{planId, phone, provider}` | Start a paid short-term guest purchase without OTP or a portal account |
+| `GET /portal/:slug/guest-payments/:id` | Public guest payment status and whether the voucher SMS was accepted |
+| `POST /portal/:slug/guest-redeem` `{code}` | Activate a payment-issued guest voucher once |
+| `POST /portal/:slug/account-purchase` `{planId, accountId, phone, provider}` | Start a 30-day-or-longer purchase for a subscriber account; `phone` receives the payment prompt |
+| `GET /portal/:slug/account-payments/:id` | Public status for a subscriber-account purchase |
 | `POST /portal/:slug/redeem` `{code}` | Redeem a voucher |
 
-Send the token as `Authorization: Bearer <token>`. The dashboard and customer portal are served by the API on the same origin, so their browser requests do not require CORS.
+Customer profile and signed-in purchase endpoints require `Authorization: Bearer <token>`; guest and subscriber-account checkout plus their payment-status endpoints are public. The public payment-status responses never return voucher codes. The dashboard and customer portal are served by the API on the same origin, so their browser requests do not require CORS.
 
 ## How access reaches FreeRADIUS
 
-When a subscription becomes active, the platform writes `radcheck` and `radreply` rows for the username `<phone>@<slug>.wifi`. When it expires or is cancelled, those rows are deleted. FreeRADIUS reads the same database through its SQL module. Details, attribute by attribute, are in the blueprint, section 5.
+When a subscription becomes active, the platform writes `radcheck` and `radreply` rows for `<phone>@<slug>.wifi` (account login) or `<voucher>@<slug>.wifi` (redeemed guest voucher). Guest vouchers use the same code as the RADIUS password. When access expires or is cancelled, those rows are deleted. FreeRADIUS reads the same database through its SQL module. Details, attribute by attribute, are in the blueprint, section 5.
 
 Things to know before connecting a router:
 
 - Import FreeRADIUS's own PostgreSQL schema **before** running `npm run migrate`, so FreeRADIUS owns the `radacct`, `nas` and related tables. The migration only creates `radcheck` and `radreply` if they are missing.
 - The Traffic page refreshes every 30 seconds and discovers router/NAS addresses from `radacct` after the first customer accounting record. Configure interim accounting updates for fresh session counters. "Recent report" means an accounting update arrived within 10 minutes; it is not a router ping or a live Mbps measurement.
 - FreeRADIUS must run in UTC, because expiry times are written in UTC.
-- On the router, set the hotspot profile's `radius-default-domain` to `<slug>.wifi` so customers type only their phone number. Verify this on RouterOS 7 during the pilot.
+- On the router, set the hotspot profile's `radius-default-domain` to `<slug>.wifi` so customers can enter just their phone number or voucher code as the username. For a guest voucher, they also enter that same voucher code as the password. Verify this on RouterOS 7 during the pilot.
 - Use FreeRADIUS's default behaviour for expired users (reject). Do not use a config that accepts expired users into an "Expired" pool for hotspot access.
 - Data caps use the custom attribute `Billing-Data-Cap` (this replaces `Max-Data` in the blueprint's section 5) and a counter that counts only usage since the current plan began. Caps are limited to 4,000 MB because the router's limit field is 32-bit. The counter lives in `deploy/freeradius/billing-counters`.
 - The install script's FreeRADIUS site rejects expired accounts (unlike the first bundle's site, which was copied from PHPNuxBill's wiki).

@@ -70,3 +70,41 @@ export async function redeemVoucher(
   ]);
   return { customerId: customer.id, hotspotPassword: customer.hotspot_password, subscription };
 }
+
+export async function redeemPaymentVoucher(
+  q: Queryable,
+  tenant: { id: string; slug: string },
+  codeInput: string,
+) {
+  const code = codeInput.trim().toUpperCase();
+  const v = await q.query<{
+    id: string;
+    plan_id: string;
+    status: string;
+    payment_id: string | null;
+    payment_status: string | null;
+    customer_id: string | null;
+  }>(
+    `select v.id, v.plan_id, v.status, v.payment_id,
+            p.status as payment_status, p.customer_id
+       from vouchers v
+       left join payments p on p.id = v.payment_id
+      where v.code = $1 and v.tenant_id = $2
+      for update of v`,
+    [code, tenant.id],
+  );
+  const voucher = v.rows[0];
+  if (!voucher?.payment_id || voucher.payment_status !== 'succeeded' || !voucher.customer_id) throw notFound('Voucher');
+  if (voucher.status !== 'unused') throw conflict('voucher_used', 'This voucher has already been used');
+
+  const subscription = await activatePlan(q, tenant, voucher.customer_id, voucher.plan_id, {
+    source: 'voucher',
+    voucherId: voucher.id,
+    allowInactivePlan: true,
+  });
+  await q.query(
+    `update vouchers set status = 'redeemed', redeemed_at = now(), redeemed_by = $2 where id = $1`,
+    [voucher.id, voucher.customer_id],
+  );
+  return { customerId: voucher.customer_id, subscription };
+}

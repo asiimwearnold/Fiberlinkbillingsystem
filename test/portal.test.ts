@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Db } from '../src/db.js';
 import { reconcilePendingPayments } from '../src/domain/reconcile.js';
+import { advanceSubscriptions } from '../src/domain/subscriptions.js';
 import { parseSecretsKey, decryptJson, encryptJson } from '../src/domain/secrets.js';
 import { OWNER_PASSWORD, TEST_CONFIG, client, createTestApp, login, makeTenant } from './helpers.js';
 
@@ -202,6 +203,193 @@ describe('MTN MoMo payments through the portal', () => {
     expect(report.revenue30d).toBe(5000);
   });
 
+  it('issues a one-time voucher after payment and enables hotspot access after redemption', async () => {
+    const o = await operator('guest-checkout');
+    const planId = await plan(o.api, { name: 'Daily', price: 1000, durationMinutes: 1440 });
+    const methods = await app.inject({ method: 'GET', url: `/portal/${o.slug}/payment-methods` });
+    expect(methods.json().providers).toEqual([{ id: 'mtn_momo', name: 'MTN Mobile Money' }]);
+    const sentBeforePayment = sms.sent.length;
+
+    const buy = await app.inject({
+      method: 'POST',
+      url: `/portal/${o.slug}/guest-purchase`,
+      payload: { planId, phone: '0772300099', provider: 'mtn_momo' },
+    });
+    expect(buy.statusCode).toBe(202);
+    const paymentId = buy.json().paymentId as string;
+    expect(sms.sent).toHaveLength(sentBeforePayment);
+
+    const pending = await app.inject({ method: 'GET', url: `/portal/${o.slug}/guest-payments/${paymentId}` });
+    expect(pending.json()).toMatchObject({ status: 'pending', accessSmsSent: false });
+    expect((await radcheck('256772300099@guest-checkout.wifi'))).toEqual({});
+
+    momo.update(momo.lastReference(), { status: 'SUCCESSFUL' });
+    const callback = await app.inject({
+      method: 'PUT',
+      url: `/v1/callbacks/mtn-momo/${o.slug}`,
+      payload: { externalId: paymentId },
+    });
+    expect(callback.statusCode).toBe(200);
+    const succeeded = await app.inject({ method: 'GET', url: `/portal/${o.slug}/guest-payments/${paymentId}` });
+    expect(succeeded.json()).toEqual({ id: paymentId, status: 'succeeded', accessSmsSent: true });
+    expect(sms.sent).toHaveLength(sentBeforePayment + 1);
+    expect(sms.sent[sms.sent.length - 1]!.phone).toBe('256772300099');
+    const message = sms.sent[sms.sent.length - 1]!.message;
+    const code = /Voucher: ([A-HJ-NP-Z2-9]{12})/.exec(message)?.[1];
+    expect(code).toBeDefined();
+    expect(message).toContain('Enter this code on the billing page');
+    expect(succeeded.json()).not.toHaveProperty('code');
+    expect((await radcheck('256772300099@guest-checkout.wifi'))).toEqual({});
+    const issued = await db.query<{ status: string }>('select status from vouchers where payment_id = $1', [paymentId]);
+    expect(issued.rows[0]?.status).toBe('unused');
+
+    const redeemed = await app.inject({
+      method: 'POST',
+      url: `/portal/${o.slug}/guest-redeem`,
+      payload: { code },
+    });
+    expect(redeemed.statusCode).toBe(200);
+    expect(redeemed.json().subscription.status).toBe('active');
+    const access = await radcheck(`${code}@guest-checkout.wifi`);
+    expect(access['Cleartext-Password']).toBe(code);
+    expect(access['Expiration']).toBeDefined();
+    const repeat = await app.inject({
+      method: 'POST',
+      url: `/portal/${o.slug}/guest-redeem`,
+      payload: { code },
+    });
+    expect(repeat.statusCode).toBe(409);
+
+    await app.inject({ method: 'GET', url: `/portal/${o.slug}/guest-payments/${paymentId}` });
+    expect(sms.sent).toHaveLength(sentBeforePayment + 1);
+    expect((await db.query('select 1 from vouchers where payment_id = $1', [paymentId])).rowCount).toBe(1);
+    await db.query(
+      `update subscriptions
+          set starts_at = now() - interval '2 minutes', expires_at = now() - interval '1 minute'
+        where voucher_id = (select id from vouchers where payment_id = $1)`,
+      [paymentId],
+    );
+    await advanceSubscriptions(db);
+    expect(await radcheck(`${code}@guest-checkout.wifi`)).toEqual({});
+  });
+
+  it('sends a guest voucher from background reconciliation when the guest leaves', async () => {
+    const o = await operator('guest-background');
+    const planId = await plan(o.api, { name: 'Daily', price: 1000, durationMinutes: 1440 });
+    const buy = await app.inject({
+      method: 'POST',
+      url: `/portal/${o.slug}/guest-purchase`,
+      payload: { planId, phone: '0772300100', provider: 'mtn_momo' },
+    });
+    const paymentId = buy.json().paymentId as string;
+    momo.update(momo.lastReference(), { status: 'SUCCESSFUL' });
+    await db.query(`update payments set created_at = now() - interval '2 minutes' where id = $1`, [paymentId]);
+
+    const result = await reconcilePendingPayments(db, {
+      secretsKey: parseSecretsKey(TEST_CONFIG.secretsKey),
+      fetchImpl: momo.fetchImpl,
+      sms,
+    });
+    expect(result.settled).toBeGreaterThanOrEqual(1);
+    expect(result.guestSmsSent).toBeGreaterThanOrEqual(1);
+    expect(sms.sent[sms.sent.length - 1]!.phone).toBe('256772300100');
+    const code = /Voucher: ([A-HJ-NP-Z2-9]{12})/.exec(sms.sent[sms.sent.length - 1]!.message)?.[1];
+    expect(code).toBeDefined();
+    expect((await radcheck(`${code}@guest-background.wifi`))).toEqual({});
+    const redeemed = await app.inject({
+      method: 'POST',
+      url: `/portal/${o.slug}/guest-redeem`,
+      payload: { code },
+    });
+    expect(redeemed.statusCode).toBe(200);
+    expect((await radcheck(`${code}@guest-background.wifi`))['Expiration']).toBeDefined();
+  });
+
+  it('retries guest voucher SMS delivery without issuing duplicate vouchers', async () => {
+    const o = await operator('guest-sms-retry');
+    const planId = await plan(o.api, { name: 'Daily', price: 1000, durationMinutes: 1440 });
+    const buy = await app.inject({
+      method: 'POST',
+      url: `/portal/${o.slug}/guest-purchase`,
+      payload: { planId, phone: '0772300101', provider: 'mtn_momo' },
+    });
+    const paymentId = buy.json().paymentId as string;
+    const sentBeforePayment = sms.sent.length;
+    momo.update(momo.lastReference(), { status: 'SUCCESSFUL' });
+    const send = sms.send;
+    sms.send = async () => {
+      throw new Error('temporary SMS outage');
+    };
+    try {
+      const firstCheck = await app.inject({ method: 'GET', url: `/portal/${o.slug}/guest-payments/${paymentId}` });
+      expect(firstCheck.json()).toEqual({ id: paymentId, status: 'succeeded', accessSmsSent: false });
+    } finally {
+      sms.send = send;
+    }
+
+    const retry = await app.inject({ method: 'GET', url: `/portal/${o.slug}/guest-payments/${paymentId}` });
+    expect(retry.json().accessSmsSent).toBe(true);
+    expect(sms.sent).toHaveLength(sentBeforePayment + 1);
+    const subs = await db.query(
+      'select 1 from subscriptions where payment_id = $1',
+      [paymentId],
+    );
+    expect(subs.rowCount).toBe(0);
+    const vouchers = await db.query(
+      'select 1 from vouchers where payment_id = $1',
+      [paymentId],
+    );
+    expect(vouchers.rowCount).toBe(1);
+  });
+
+  it('sends a 30-day subscriber plan prompt to the payer number and activates the identified account', async () => {
+    const o = await operator('account-purchase');
+    const planId = await plan(o.api, { name: 'Monthly', price: 25000, durationMinutes: 30 * 24 * 60 });
+    const customer = await o.api.post('/v1/customers', {
+      phone: '0772300200',
+      accountId: 'Fiber45723',
+    });
+    expect(customer.statusCode).toBe(201);
+    expect(customer.json().accountId).toBe('fiber45723');
+
+    const wrongCustomer = await customerLogin(o.slug, '0772300202');
+    const mismatched = await wrongCustomer.post(`/portal/${o.slug}/account-purchase`, {
+      planId,
+      accountId: 'fiber45723',
+      phone: '0772300201',
+      provider: 'mtn_momo',
+    });
+    expect(mismatched.statusCode).toBe(403);
+
+    const guestMonthly = await app.inject({
+      method: 'POST',
+      url: `/portal/${o.slug}/guest-purchase`,
+      payload: { planId, phone: '0772300201', provider: 'mtn_momo' },
+    });
+    expect(guestMonthly.statusCode).toBe(400);
+
+    const purchase = await app.inject({
+      method: 'POST',
+      url: `/portal/${o.slug}/account-purchase`,
+      payload: { planId, accountId: 'FIBER45723', phone: '0772300201', provider: 'mtn_momo' },
+    });
+    expect(purchase.statusCode).toBe(202);
+    const paymentId = purchase.json().paymentId as string;
+    const request = momo.calls.filter((call) => call.url.endsWith('/collection/v1_0/requesttopay')).at(-1);
+    expect(request?.body.payer.partyId).toBe('256772300201');
+
+    momo.update(momo.lastReference(), { status: 'SUCCESSFUL' });
+    const status = await app.inject({ method: 'GET', url: `/portal/${o.slug}/account-payments/${paymentId}` });
+    expect(status.json()).toEqual({ id: paymentId, status: 'succeeded' });
+    const subscription = await db.query(
+      'select 1 from subscriptions where payment_id = $1 and customer_id = $2',
+      [paymentId, customer.json().id],
+    );
+    expect(subscription.rowCount).toBe(1);
+    expect((await radcheck('256772300200@account-purchase.wifi'))['Expiration']).toBeDefined();
+    expect((await db.query('select 1 from vouchers where payment_id = $1', [paymentId])).rowCount).toBe(0);
+  });
+
   it('marks a declined payment as failed and grants nothing', async () => {
     const o = await operator('pay-declined');
     const planId = await plan(o.api, { name: 'Daily', price: 1000, durationMinutes: 1440 });
@@ -280,7 +468,7 @@ describe('MTN MoMo payments through the portal', () => {
     momo.update(momo.lastReference(), { status: 'SUCCESSFUL' });
     await db.query(`update payments set created_at = now() - interval '2 minutes' where id = $1`, [paymentId]);
 
-    const deps = { secretsKey: parseSecretsKey(TEST_CONFIG.secretsKey), fetchImpl: momo.fetchImpl };
+    const deps = { secretsKey: parseSecretsKey(TEST_CONFIG.secretsKey), fetchImpl: momo.fetchImpl, sms };
     const r = await reconcilePendingPayments(db, deps);
     expect(r.settled).toBeGreaterThanOrEqual(1);
     expect((await radcheck('256772300015@pay-bg.wifi'))['Expiration']).toBeDefined();
@@ -292,7 +480,7 @@ describe('MTN MoMo payments through the portal', () => {
     const c = await customerLogin(o.slug, '0772300016');
     const paymentId = (await c.post(`/portal/${o.slug}/purchase`, { planId })).json().paymentId as string;
     await db.query(`update payments set created_at = now() - interval '25 hours' where id = $1`, [paymentId]);
-    const r = await reconcilePendingPayments(db, { secretsKey: parseSecretsKey(TEST_CONFIG.secretsKey), fetchImpl: momo.fetchImpl });
+    const r = await reconcilePendingPayments(db, { secretsKey: parseSecretsKey(TEST_CONFIG.secretsKey), fetchImpl: momo.fetchImpl, sms });
     expect(r.expired).toBeGreaterThanOrEqual(1);
     expect((await db.query<{ status: string }>('select status from payments where id = $1', [paymentId])).rows[0]!.status).toBe('failed');
   });

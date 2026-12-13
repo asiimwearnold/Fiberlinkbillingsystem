@@ -10,6 +10,7 @@ export interface PlanRow {
   price: number;
   currency: string;
   durationMinutes: number;
+  accountRequired: boolean;
   rateLimit: string | null;
   dataCapMb: number | null;
   sharedUsers: number;
@@ -71,6 +72,7 @@ export function Plans() {
                         <td>
                           <strong>{p.name}</strong>
                           {p.price === 0 && p.maxFreePerCustomer ? <div className="muted">Free, {p.maxFreePerCustomer}x per customer</div> : null}
+                          {p.accountRequired ? <div className="muted">Subscriber account ID required</div> : null}
                         </td>
                         <td className="num">{p.price === 0 ? 'Free' : formatMoney(p.price, p.currency)}</td>
                         <td>{formatDuration(p.durationMinutes)}</td>
@@ -166,14 +168,39 @@ function PlanForm({ plan, onClose }: { plan: PlanRow | null; onClose: (saved: bo
         <TextField label="Plan name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Daily 2 Mbps" required />
         <TextField label="Price (UGX)" hint="Enter 0 for a free plan" type="number" min={0} step={1} value={price} onChange={(e) => setPrice(e.target.value)} required />
         {isNew ? (
-          <div className="row">
-            <TextField label="Lasts" type="number" min={1} value={amount} onChange={(e) => setAmount(e.target.value)} required />
-            <SelectField label="Unit" value={unit} onChange={(e) => setUnit(e.target.value as typeof unit)}>
-              <option value="minutes">minutes</option>
-              <option value="hours">hours</option>
-              <option value="days">days</option>
-            </SelectField>
-          </div>
+          <>
+            <div className="row">
+              <TextField label="Lasts" type="number" min={1} value={amount} onChange={(e) => setAmount(e.target.value)} required />
+              <SelectField label="Unit" value={unit} onChange={(e) => setUnit(e.target.value as typeof unit)}>
+                <option value="minutes">minutes</option>
+                <option value="hours">hours</option>
+                <option value="days">days</option>
+              </SelectField>
+            </div>
+            <div className="actions" aria-label="Common plan durations">
+              <span className="field-hint">Quick terms:</span>
+              {[
+                { label: '1 month · 30 days', days: 30 },
+                { label: '3 months · 90 days', days: 90 },
+                { label: '1 year · 365 days', days: 365 },
+              ].map(({ label, days }) => (
+                <Button
+                  key={days}
+                  type="button"
+                  variant="secondary"
+                  className="btn-small"
+                  aria-pressed={unit === 'days' && amount === String(days)}
+                  onClick={() => {
+                    setUnit('days');
+                    setAmount(String(days));
+                  }}
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
+            <p className="field-hint">Paid plans of 30 days or longer require a subscriber account ID at checkout.</p>
+          </>
         ) : (
           <p className="field-hint" style={{ marginBottom: 14 }}>
             The length of a plan cannot be changed after it is created. Create a new plan instead.

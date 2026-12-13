@@ -1,5 +1,5 @@
 import type { Queryable } from '../db.js';
-import { badRequest, notFound } from './errors.js';
+import { badRequest, conflict, notFound } from './errors.js';
 import { normalizePhone, randomDigits } from './util.js';
 import { syncCustomerAccess } from './subscriptions.js';
 
@@ -8,6 +8,7 @@ export interface CustomerRow {
   tenant_id: string;
   phone: string;
   name: string | null;
+  account_id: string | null;
   hotspot_password: string;
   created_at: Date;
 }
@@ -17,6 +18,7 @@ export const publicCustomer = (c: CustomerRow) => ({
   id: c.id,
   phone: c.phone,
   name: c.name,
+  accountId: c.account_id,
   createdAt: c.created_at,
 });
 
@@ -44,6 +46,25 @@ export async function getCustomer(q: Queryable, tenantId: string, id: string): P
   const r = await q.query<CustomerRow>('select * from customers where id = $1 and tenant_id = $2', [id, tenantId]);
   if (!r.rows[0]) throw notFound('Customer');
   return r.rows[0];
+}
+
+export async function setCustomerAccountId(
+  q: Queryable,
+  tenantId: string,
+  id: string,
+  accountId: string | null,
+): Promise<CustomerRow> {
+  try {
+    const r = await q.query<CustomerRow>(
+      'update customers set account_id = $3 where id = $1 and tenant_id = $2 returning *',
+      [id, tenantId, accountId?.trim().toLowerCase() || null],
+    );
+    if (!r.rows[0]) throw notFound('Customer');
+    return r.rows[0];
+  } catch (err: any) {
+    if (err?.code === '23505') throw conflict('customer_account_exists', 'That subscriber account ID is already assigned');
+    throw err;
+  }
 }
 
 export async function resetHotspotPassword(q: Queryable, tenantId: string, id: string): Promise<string> {

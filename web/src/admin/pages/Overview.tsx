@@ -25,6 +25,65 @@ interface Traffic {
   routers: Array<{ nasIp: string; openSessions: number; lastSeen: string; recentlySeen: boolean }>;
 }
 
+function SetupChecklist({
+  summary,
+  trafficState,
+  can,
+}: {
+  summary: Summary;
+  trafficState: Traffic['state'] | undefined;
+  can: (permission: string) => boolean;
+}) {
+  const steps: Array<{ title: string; description: string; href: string; action: string; done: boolean }> = [];
+  if (can('plans:write')) {
+    steps.push({
+      title: 'Create your first plan',
+      description: 'Set the price, speed and duration customers can buy.',
+      href: '/admin/plans',
+      action: 'Open plans',
+      done: summary.activeByPlan.length > 0,
+    });
+  }
+  if (can('customers:write')) {
+    steps.push({
+      title: 'Add your first customer',
+      description: 'Add a customer yourself or share your portal link.',
+      href: '/admin/customers',
+      action: 'Open customers',
+      done: summary.customers > 0,
+    });
+  }
+  if (can('traffic:read') && trafficState && trafficState !== 'ready') {
+    steps.push({
+      title: 'Connect FreeRADIUS accounting',
+      description: 'Enable accounting on your router; it will appear after its first report.',
+      href: '/admin/traffic',
+      action: 'View setup',
+      done: false,
+    });
+  }
+
+  const completed = steps.filter((step) => step.done).length;
+  if (!steps.some((step) => !step.done)) return null;
+
+  return (
+    <Card title="Get started" actions={<span className="muted">{completed} of {steps.length} complete</span>}>
+      <ol className="setup-checklist">
+        {steps.map((step, index) => (
+          <li className={`setup-checklist-item${step.done ? ' is-done' : ''}`} key={step.title}>
+            <span className="setup-checklist-number" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
+            <div className="setup-checklist-copy">
+              <strong>{step.title}</strong>
+              <p>{step.description}</p>
+            </div>
+            {step.done ? <Badge tone="good">Done</Badge> : <Link className="text-link" to={step.href}>{step.action}</Link>}
+          </li>
+        ))}
+      </ol>
+    </Card>
+  );
+}
+
 function RevenueChart({ data }: { data: Daily }) {
   const width = 1000;
   const height = 250;
@@ -68,7 +127,7 @@ function RevenueChart({ data }: { data: Daily }) {
 }
 
 export function Overview() {
-  const { api } = useAuth();
+  const { api, can } = useAuth();
   const summary = useAsync(() => api.get<Summary>('/v1/reports/summary'), []);
   const daily = useAsync(() => api.get<Daily>('/v1/reports/revenue-daily?days=30'), []);
   const traffic = useAsync(() => api.get<Traffic>('/v1/reports/traffic'), []);
@@ -90,6 +149,7 @@ export function Overview() {
       <Async state={summary}>
         {(s) => (
           <>
+            <SetupChecklist summary={s} trafficState={traffic.data?.state} can={can} />
             <div className="stats">
               <Stat label="Money received" value={formatMoney(s.revenue30d, s.currency)} hint="Mobile money · last 30 days" />
               <Stat label="Active subscriptions" value={s.activeSubscriptions} hint="Plans running now" />

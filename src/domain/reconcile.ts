@@ -1,12 +1,15 @@
 import type { Db } from '../db.js';
+import type { SmsSender } from '../sms.js';
 import { loadProvider } from '../payments/providers.js';
 import type { PaymentProvider } from '../payments/provider.js';
 import { audit } from './audit.js';
+import { retryGuestAccessSms } from './guest-delivery.js';
 import { confirmPayment } from './payment-confirm.js';
 import { failPayment } from './payments.js';
 
 export interface ReconcileDeps {
   secretsKey: Buffer;
+  sms: SmsSender;
   fetchImpl?: typeof fetch;
 }
 
@@ -14,7 +17,16 @@ export interface ReconcileDeps {
  * Settles payments the customer approved after closing the portal, and gives up
  * on payments still pending after 24 hours. Run every minute.
  */
-export async function reconcilePendingPayments(db: Db, deps: ReconcileDeps): Promise<{ checked: number; settled: number; expired: number }> {
+export async function reconcilePendingPayments(
+  db: Db,
+  deps: ReconcileDeps,
+): Promise<{
+  checked: number;
+  settled: number;
+  expired: number;
+  guestSmsSent: number;
+  guestSmsFailures: Array<{ paymentId: string; error: unknown }>;
+}> {
   const stale = await db.query<{ id: string }>(
     `select id from payments where status = 'pending' and created_at < now() - interval '24 hours'`,
   );
@@ -47,5 +59,12 @@ export async function reconcilePendingPayments(db: Db, deps: ReconcileDeps): Pro
       }).catch(() => undefined);
     }
   }
-  return { checked: due.rows.length, settled, expired: stale.rows.length };
+  const delivery = await retryGuestAccessSms(db, deps.sms);
+  return {
+    checked: due.rows.length,
+    settled,
+    expired: stale.rows.length,
+    guestSmsSent: delivery.sent,
+    guestSmsFailures: delivery.failures,
+  };
 }

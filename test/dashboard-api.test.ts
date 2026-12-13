@@ -50,6 +50,23 @@ describe('/v1/me', () => {
 });
 
 describe('customer list', () => {
+  it('lets operators assign unique subscriber account IDs', async () => {
+    const o = await owner('account-id');
+    const customer = await o.api.post('/v1/customers', {
+      phone: '0772400090',
+      accountId: 'Fiber45723',
+    });
+    expect(customer.statusCode).toBe(201);
+    expect(customer.json().accountId).toBe('fiber45723');
+
+    const second = await o.api.post('/v1/customers', { phone: '0772400091' });
+    const duplicate = await o.api.patch(`/v1/customers/${second.json().id}`, { accountId: 'FIBER45723' });
+    expect(duplicate.statusCode).toBe(409);
+
+    const changed = await o.api.patch(`/v1/customers/${second.json().id}`, { accountId: 'fiber45724' });
+    expect(changed.json().accountId).toBe('fiber45724');
+  });
+
   it('shows each customer\'s current plan and searches by phone or name', async () => {
     const o = await owner('cust-list');
     const planId = (await o.api.post('/v1/plans', { name: 'Daily', price: 1000, durationMinutes: 1440 })).json().id;

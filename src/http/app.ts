@@ -27,11 +27,13 @@ import {
   getCustomer,
   publicCustomer,
   resetHotspotPassword,
+  setCustomerAccountId,
   type CustomerRow,
 } from '../domain/customers.js';
 import { AppError, badRequest, conflict, forbidden, notFound, unauthorized } from '../domain/errors.js';
-import { confirmPayment } from '../domain/payment-confirm.js';
+import { confirmPayment, type ConfirmResult } from '../domain/payment-confirm.js';
 import { createPendingPayment, failPayment } from '../domain/payments.js';
+import { sendGuestAccessToken } from '../domain/guest-delivery.js';
 import { requestOtp, verifyOtp } from '../domain/portal.js';
 import { maskSecret, parseSecretsKey } from '../domain/secrets.js';
 import { radiusUsername } from '../domain/radius.js';
@@ -39,8 +41,8 @@ import { createPlan, listPlans, updatePlan } from '../domain/plans.js';
 import { revenueDaily, summary } from '../domain/reports.js';
 import { radiusTraffic } from '../domain/traffic.js';
 import { activatePlan, cancelSubscription } from '../domain/subscriptions.js';
-import { createVoucherBatch, redeemVoucher } from '../domain/vouchers.js';
-import { safeEqual } from '../domain/util.js';
+import { createVoucherBatch, redeemPaymentVoucher, redeemVoucher } from '../domain/vouchers.js';
+import { normalizePhone, safeEqual } from '../domain/util.js';
 import { MTN_MOMO, deleteProviderConfig, loadProvider, readProviderConfig, saveProviderConfig } from '../payments/providers.js';
 import type { MomoConfig } from '../payments/mtn-momo.js';
 import type { SmsSender } from '../sms.js';
@@ -75,6 +77,8 @@ export interface BuildOptions {
 }
 
 const phoneField = z.string().min(9).max(20);
+const accountIdField = z.string().trim().min(4).max(32).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
+const ACCOUNT_PLAN_MINUTES = 30 * 24 * 60;
 const pagination = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
   offset: z.coerce.number().int().min(0).default(0),
@@ -350,7 +354,9 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
                 where s.customer_id = c.id and s.status = 'active') as active_plan,
               (select s.expires_at from subscriptions s where s.customer_id = c.id and s.status = 'active') as active_until
          from customers c
-        where c.tenant_id = $1 and ($5 = '' or ($2 <> '' and c.phone like '%' || $2 || '%') or lower(coalesce(c.name, '')) like '%' || lower($5) || '%')
+        where c.tenant_id = $1 and ($5 = '' or ($2 <> '' and c.phone like '%' || $2 || '%')
+          or lower(coalesce(c.name, '')) like '%' || lower($5) || '%'
+          or lower(coalesce(c.account_id, '')) like '%' || lower($5) || '%')
         order by c.created_at desc limit $3 offset $4`,
       [req.auth.tenantId, digits, limit, offset, q ?? ''],
     );
@@ -360,9 +366,16 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
   });
 
   app.post('/v1/customers', { preHandler: guard('customers:write') }, async (req, reply) => {
-    const body = z.object({ phone: phoneField, name: z.string().max(100).optional() }).parse(req.body);
+    const body = z.object({
+      phone: phoneField,
+      name: z.string().max(100).optional(),
+      accountId: accountIdField.optional(),
+    }).parse(req.body);
     const out = await db.tx(async (q) => {
       const res = await findOrCreateCustomer(q, req.auth.tenantId, body.phone, body.name);
+      if (body.accountId) {
+        res.customer = await setCustomerAccountId(q, req.auth.tenantId, res.customer.id, body.accountId);
+      }
       if (res.created) {
         await audit(q, { ...actor(req.auth), action: 'customer.create', entity: 'customer', entityId: res.customer.id });
       }
@@ -383,6 +396,16 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
       [id, req.auth.tenantId],
     );
     return { ...publicCustomer(c), subscriptions: subs.rows };
+  });
+
+  app.patch('/v1/customers/:id', { preHandler: guard('customers:write') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const body = z.object({ accountId: accountIdField.nullable() }).parse(req.body);
+    return db.tx(async (q) => {
+      const customer = await setCustomerAccountId(q, req.auth.tenantId, id, body.accountId);
+      await audit(q, { ...actor(req.auth), action: 'customer.account_id.update', entity: 'customer', entityId: id });
+      return publicCustomer(customer);
+    });
   });
 
   app.post('/v1/customers/:id/reset-password', { preHandler: guard('customers:write') }, async (req) => {
@@ -739,9 +762,18 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
         price: p.price,
         currency: p.currency,
         durationMinutes: p.durationMinutes,
+        accountRequired: p.accountRequired,
         rateLimit: p.rateLimit,
         dataCapMb: p.dataCapMb,
       })),
+    };
+  });
+
+  app.get('/portal/:slug/payment-methods', { config: portalLimit(60) }, async (req) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl, MTN_MOMO);
+    return {
+      providers: provider ? [{ id: MTN_MOMO, name: 'MTN Mobile Money' }] : [],
     };
   });
 
@@ -772,11 +804,19 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
         where s.customer_id = $1 and s.status in ('active', 'queued') order by s.starts_at`,
       [c.id],
     );
+    const activeVoucher = await db.query<{ code: string }>(
+      `select v.code from subscriptions s
+         join vouchers v on v.id = s.voucher_id
+        where s.customer_id = $1 and s.status = 'active' and v.payment_id is not null
+        limit 1`,
+      [c.id],
+    );
     return {
       phone: c.phone,
       name: c.name,
-      // On the hotspot login page the customer types their phone number and this password.
-      hotspot: { username: c.phone, password: c.hotspot_password, networkUser: radiusUsername(t.slug, c.phone) },
+      hotspot: activeVoucher.rows[0]
+        ? { username: activeVoucher.rows[0].code, password: activeVoucher.rows[0].code }
+        : { username: c.phone, password: c.hotspot_password, networkUser: radiusUsername(t.slug, c.phone) },
       subscriptions: subs.rows,
     };
   });
@@ -786,12 +826,15 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
     const customer = await portalCustomer(req, t.id);
     const body = z.object({ planId: z.string().uuid() }).parse(req.body);
 
-    const planRes = await db.query<{ id: string; name: string; price: number; currency: string; active: boolean }>(
-      'select id, name, price, currency, active from plans where id = $1 and tenant_id = $2',
+    const planRes = await db.query<{ id: string; name: string; price: number; currency: string; active: boolean; duration_minutes: number }>(
+      'select id, name, price, currency, active, duration_minutes from plans where id = $1 and tenant_id = $2',
       [body.planId, t.id],
     );
     const plan = planRes.rows[0];
     if (!plan || !plan.active) throw notFound('Plan');
+    if (plan.price > 0 && plan.duration_minutes >= ACCOUNT_PLAN_MINUTES) {
+      throw badRequest('subscriber_account_required', 'Enter the subscriber account ID to buy this plan');
+    }
 
     if (plan.price === 0) {
       const sub = await db.tx(async (q) => {
@@ -830,19 +873,148 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
     return reply.status(202).send({ paymentId, status: 'pending' });
   });
 
+  app.post('/portal/:slug/guest-purchase', { config: portalLimit(10) }, async (req, reply) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const body = z
+      .object({ planId: z.string().uuid(), phone: phoneField, provider: z.literal(MTN_MOMO) })
+      .parse(req.body);
+    const phone = normalizePhone(body.phone);
+    if (!phone) throw badRequest('invalid_phone', 'Enter a valid Uganda mobile number');
+
+    const planRes = await db.query<{ id: string; name: string; price: number; currency: string; active: boolean; duration_minutes: number }>(
+      'select id, name, price, currency, active, duration_minutes from plans where id = $1 and tenant_id = $2',
+      [body.planId, t.id],
+    );
+    const plan = planRes.rows[0];
+    if (!plan || !plan.active) throw notFound('Plan');
+    if (plan.price === 0) throw badRequest('guest_paid_plan_required', 'Choose a paid plan for guest checkout');
+    if (plan.duration_minutes >= ACCOUNT_PLAN_MINUTES) {
+      throw badRequest('subscriber_account_required', 'Choose a subscriber-account plan and enter its account ID');
+    }
+
+    const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl, body.provider);
+    if (!provider) throw new AppError(503, 'payments_unavailable', 'Mobile money payments are not available right now');
+
+    const { customer, created } = await findOrCreateCustomer(db, t.id, phone);
+    if (created) {
+      await audit(db, { tenantId: t.id, actorType: 'system', action: 'customer.register', entity: 'customer', entityId: customer.id });
+    }
+    const pending = await db.query<{ n: number }>(
+      `select count(*)::int as n from payments where customer_id = $1 and status = 'pending' and created_at > now() - interval '10 minutes'`,
+      [customer.id],
+    );
+    if (pending.rows[0]!.n >= 3) {
+      throw new AppError(429, 'too_many_requests', 'Please finish or wait for your earlier payment requests first');
+    }
+    const recent = await db.query<{ n: number }>(
+      `select count(*)::int as n from payments
+        where customer_id = $1 and guest_checkout and created_at > now() - interval '15 minutes'`,
+      [customer.id],
+    );
+    if (recent.rows[0]!.n >= 5) {
+      throw new AppError(429, 'too_many_requests', 'Too many payment prompts for this number. Please wait a few minutes.');
+    }
+
+    const reference = randomUUID();
+    const paymentId = await createPendingPayment(db, t.id, customer.id, plan.id, body.provider, reference, true);
+    try {
+      await provider.requestPayment({
+        reference,
+        amount: plan.price,
+        currency: plan.currency,
+        phone,
+        externalId: paymentId,
+        message: `WiFi ${plan.name}`,
+      });
+    } catch (err) {
+      req.log.warn({ err }, 'guest payment request failed');
+      await failPayment(db, paymentId, { error: (err as Error).message });
+      throw new AppError(502, 'payment_request_failed', 'Could not start the mobile money payment. Please try again.');
+    }
+    return reply.status(202).send({ paymentId, status: 'pending' });
+  });
+
+  app.post('/portal/:slug/account-purchase', { config: portalLimit(10) }, async (req, reply) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const body = z
+      .object({ planId: z.string().uuid(), accountId: accountIdField, phone: phoneField, provider: z.literal(MTN_MOMO) })
+      .parse(req.body);
+    const phone = normalizePhone(body.phone);
+    if (!phone) throw badRequest('invalid_phone', 'Enter a valid Uganda mobile number');
+
+    const planRes = await db.query<{ id: string; name: string; price: number; currency: string; active: boolean; duration_minutes: number }>(
+      'select id, name, price, currency, active, duration_minutes from plans where id = $1 and tenant_id = $2',
+      [body.planId, t.id],
+    );
+    const plan = planRes.rows[0];
+    if (!plan || !plan.active) throw notFound('Plan');
+    if (plan.price === 0 || plan.duration_minutes < ACCOUNT_PLAN_MINUTES) {
+      throw badRequest('subscriber_plan_required', 'Choose a paid plan of at least 30 days');
+    }
+
+    const account = await db.query<CustomerRow>(
+      'select * from customers where tenant_id = $1 and lower(account_id) = lower($2)',
+      [t.id, body.accountId],
+    );
+    const customer = account.rows[0];
+    if (!customer) throw notFound('Subscriber account');
+    if (req.headers.authorization) {
+      const signedInCustomer = await portalCustomer(req, t.id);
+      if (signedInCustomer.id !== customer.id) {
+        throw new AppError(403, 'account_mismatch', 'Sign in with the phone number linked to this subscriber account');
+      }
+    }
+
+    const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl, body.provider);
+    if (!provider) throw new AppError(503, 'payments_unavailable', 'Mobile money payments are not available right now');
+    const pending = await db.query<{ n: number }>(
+      `select count(*)::int as n from payments
+        where customer_id = $1 and status = 'pending' and created_at > now() - interval '10 minutes'`,
+      [customer.id],
+    );
+    if (pending.rows[0]!.n >= 3) {
+      throw new AppError(429, 'too_many_requests', 'Please finish or wait for earlier payment requests for this account');
+    }
+    const recent = await db.query<{ n: number }>(
+      `select count(*)::int as n from payments
+        where customer_id = $1 and account_checkout and created_at > now() - interval '15 minutes'`,
+      [customer.id],
+    );
+    if (recent.rows[0]!.n >= 5) {
+      throw new AppError(429, 'too_many_requests', 'Too many payment prompts for this account. Please wait a few minutes.');
+    }
+
+    const reference = randomUUID();
+    const paymentId = await createPendingPayment(db, t.id, customer.id, plan.id, body.provider, reference, false, true);
+    try {
+      await provider.requestPayment({
+        reference,
+        amount: plan.price,
+        currency: plan.currency,
+        phone,
+        externalId: paymentId,
+        message: `WiFi ${plan.name}`,
+      });
+    } catch (err) {
+      req.log.warn({ err }, 'subscriber account payment request failed');
+      await failPayment(db, paymentId, { error: (err as Error).message });
+      throw new AppError(502, 'payment_request_failed', 'Could not start the mobile money payment. Please try again.');
+    }
+    return reply.status(202).send({ paymentId, status: 'pending' });
+  });
+
   app.get('/portal/:slug/payments/:id', { config: portalLimit(60) }, async (req) => {
     const params = slugParam.extend({ id: z.string().uuid() }).parse(req.params);
     const t = await portalTenant(params.slug);
     const customer = await portalCustomer(req, t.id);
-    const found = await db.query<{ status: string }>('select status from payments where id = $1 and tenant_id = $2 and customer_id = $3', [
-      params.id,
-      t.id,
-      customer.id,
-    ]);
+    const found = await db.query<{ status: string; provider: string; guest_checkout: boolean }>(
+      'select status, provider, guest_checkout from payments where id = $1 and tenant_id = $2 and customer_id = $3',
+      [params.id, t.id, customer.id],
+    );
     if (!found.rows[0]) throw notFound('Payment');
     let status = found.rows[0].status;
     if (status === 'pending') {
-      const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl);
+      const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl, found.rows[0].provider);
       if (provider) {
         try {
           status = await confirmPayment(db, provider, params.id);
@@ -851,7 +1023,89 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
         }
       }
     }
+    const accessSmsSent = found.rows[0].guest_checkout && status === 'succeeded'
+      ? await sendGuestAccessToken(db, opts.sms, params.id).catch((err) => {
+          req.log.error({ err, paymentId: params.id }, 'guest access SMS delivery failed');
+          return false;
+        })
+      : undefined;
+    return { id: params.id, status, ...(accessSmsSent === undefined ? {} : { accessSmsSent }) };
+  });
+
+  app.get('/portal/:slug/guest-payments/:id', { config: portalLimit(60) }, async (req) => {
+    const params = slugParam.extend({ id: z.string().uuid() }).parse(req.params);
+    const t = await portalTenant(params.slug);
+    const found = await db.query<{ status: string; provider: string }>(
+      `select status, provider from payments
+        where id = $1 and tenant_id = $2 and guest_checkout`,
+      [params.id, t.id],
+    );
+    if (!found.rows[0]) throw notFound('Payment');
+    let status = found.rows[0].status;
+    if (status === 'pending') {
+      const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl, found.rows[0].provider);
+      if (provider) {
+        try {
+          status = await confirmPayment(db, provider, params.id);
+        } catch (err) {
+          req.log.warn({ err, paymentId: params.id }, 'guest payment check failed');
+        }
+      }
+    }
+    const accessSmsSent =
+      status === 'succeeded'
+        ? await sendGuestAccessToken(db, opts.sms, params.id).catch((err) => {
+            req.log.error({ err, paymentId: params.id }, 'guest access SMS delivery failed');
+            return false;
+          })
+        : false;
+    return { id: params.id, status, accessSmsSent };
+  });
+
+  app.get('/portal/:slug/account-payments/:id', { config: portalLimit(60) }, async (req) => {
+    const params = slugParam.extend({ id: z.string().uuid() }).parse(req.params);
+    const t = await portalTenant(params.slug);
+    const found = await db.query<{ status: string; provider: string }>(
+      `select status, provider from payments
+        where id = $1 and tenant_id = $2 and account_checkout`,
+      [params.id, t.id],
+    );
+    if (!found.rows[0]) throw notFound('Payment');
+    let status = found.rows[0].status;
+    if (status === 'pending') {
+      const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl, found.rows[0].provider);
+      if (provider) {
+        try {
+          status = await confirmPayment(db, provider, params.id);
+        } catch (err) {
+          req.log.warn({ err, paymentId: params.id }, 'subscriber account payment check failed');
+        }
+      }
+    }
     return { id: params.id, status };
+  });
+
+  app.post('/portal/:slug/guest-redeem', { config: portalLimit(10) }, async (req) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const body = z.object({ code: z.string().trim().min(4).max(20) }).parse(req.body);
+    return db.tx(async (q) => {
+      const out = await redeemPaymentVoucher(q, t, body.code);
+      await audit(q, {
+        tenantId: t.id,
+        actorType: 'system',
+        action: 'guest_voucher.redeem',
+        entity: 'customer',
+        entityId: out.customerId,
+      });
+      return {
+        subscription: {
+          id: out.subscription.id,
+          status: out.subscription.status,
+          startsAt: out.subscription.starts_at,
+          expiresAt: out.subscription.expires_at,
+        },
+      };
+    });
   });
 
   app.post('/portal/:slug/redeem', { config: portalLimit(10) }, async (req) => {
@@ -875,17 +1129,26 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
       const t = await portalTenant(slugParam.parse(req.params).slug);
       const body = z.object({ externalId: z.string().uuid() }).passthrough().safeParse(req.body);
       if (!body.success) throw badRequest('invalid_callback', 'Missing or invalid externalId');
-      const pay = await db.query<{ id: string }>(
-        `select id from payments where id = $1 and tenant_id = $2 and provider = $3`,
+      const pay = await db.query<{ id: string; guest_checkout: boolean }>(
+        `select id, guest_checkout from payments where id = $1 and tenant_id = $2 and provider = $3`,
         [body.data.externalId, t.id, MTN_MOMO],
       );
       if (!pay.rows[0]) throw notFound('Payment');
       const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl);
       if (!provider) throw notFound('Payment settings');
+      let status: ConfirmResult;
       try {
-        await confirmPayment(db, provider, pay.rows[0].id);
+        status = await confirmPayment(db, provider, pay.rows[0].id);
       } catch (err) {
         req.log.warn({ err }, 'callback confirmation failed');
+        return { ok: true };
+      }
+      if (status === 'succeeded' && pay.rows[0].guest_checkout) {
+        try {
+          await sendGuestAccessToken(db, opts.sms, pay.rows[0].id);
+        } catch (err) {
+          req.log.error({ err, paymentId: pay.rows[0].id }, 'guest access SMS delivery failed; will retry');
+        }
       }
       return { ok: true };
     },

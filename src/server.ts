@@ -17,6 +17,11 @@ export interface StartServerOptions extends CreateAppRuntimeOptions {
   runMaintenanceLoop?: boolean;
 }
 
+export function resolveWebRoot(configuredRoot: string | undefined, defaultRoot: string): string | undefined {
+  const candidate = configuredRoot?.trim() || defaultRoot;
+  return existsSync(join(candidate, 'admin.html')) ? candidate : undefined;
+}
+
 export async function createAppRuntime(options: CreateAppRuntimeOptions = {}) {
   const config = loadConfig();
   const db = createPgDb(config.databaseUrl);
@@ -39,19 +44,20 @@ export async function createAppRuntime(options: CreateAppRuntimeOptions = {}) {
 
   let webRoot: string | undefined;
   if (options.serveWeb !== false) {
-    const candidate = process.env.WEB_ROOT ?? join(import.meta.dirname, '..', 'web', 'dist');
-    webRoot = existsSync(join(candidate, 'admin.html')) ? candidate : undefined;
+    const defaultRoot = join(import.meta.dirname, '..', 'web', 'dist');
+    const candidate = process.env.WEB_ROOT?.trim() || defaultRoot;
+    webRoot = resolveWebRoot(process.env.WEB_ROOT, defaultRoot);
     if (!webRoot) {
       console.warn(`Dashboard files not found in ${candidate}: serving the API only.`);
     }
   }
 
   const app = await buildApp({ db, config, sms, logger: true, webRoot });
-  return { app, db, config };
+  return { app, db, config, sms };
 }
 
 export async function startServer(options: StartServerOptions = {}) {
-  const { app, db, config } = await createAppRuntime(options);
+  const { app, db, config, sms } = await createAppRuntime(options);
   let timer: NodeJS.Timeout | undefined;
   if (options.runMaintenanceLoop !== false) {
     const secretsKey = parseSecretsKey(config.secretsKey);
@@ -62,8 +68,22 @@ export async function startServer(options: StartServerOptions = {}) {
       try {
         const subs = await advanceSubscriptions(db);
         if (subs.expired || subs.promoted) app.log.info(subs, 'subscriptions advanced');
-        const pays = await reconcilePendingPayments(db, { secretsKey });
-        if (pays.settled || pays.expired) app.log.info(pays, 'payments reconciled');
+        const pays = await reconcilePendingPayments(db, { secretsKey, sms });
+        if (pays.settled || pays.expired || pays.guestSmsSent) {
+          app.log.info(
+            { checked: pays.checked, settled: pays.settled, expired: pays.expired, guestSmsSent: pays.guestSmsSent },
+            'payments reconciled',
+          );
+        }
+        for (const failure of pays.guestSmsFailures) {
+          app.log.error(
+            {
+              paymentId: failure.paymentId,
+              error: failure.error instanceof Error ? failure.error.message : 'SMS delivery failed',
+            },
+            'guest access SMS delivery failed; will retry',
+          );
+        }
       } catch (err) {
         app.log.error(err, 'scheduled job failed');
       } finally {

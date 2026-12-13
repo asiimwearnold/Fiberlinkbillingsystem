@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { createApi, type Api } from '../shared/api';
 import { dataLabel, displayPhone, formatDateTime, formatDuration, formatMoney, speedLabel, timeLeft } from '../shared/format';
-import { Button, Card, CopyButton, Modal, Spinner, TextField, ToastProvider, useAsync, useToast } from '../shared/ui';
+import { Button, Card, CopyButton, Modal, SelectField, Spinner, TextField, ToastProvider, useAsync, useToast } from '../shared/ui';
 import { customerMessage } from './messages';
 
 interface PlanInfo {
@@ -10,12 +10,17 @@ interface PlanInfo {
   price: number;
   currency: string;
   durationMinutes: number;
+  accountRequired: boolean;
   rateLimit: string | null;
   dataCapMb: number | null;
 }
 interface PublicPlans {
   operator: string;
   plans: PlanInfo[];
+}
+interface PaymentMethod {
+  id: 'mtn_momo';
+  name: string;
 }
 interface Me {
   phone: string;
@@ -75,7 +80,7 @@ export function App({ slug, fetchImpl, pollMs = 3000 }: { slug: string; fetchImp
         ) : token ? (
           <Home slug={slug} api={api} plans={plans.data.plans} operator={plans.data.operator} onSignOut={signOut} pollMs={pollMs} />
         ) : (
-          <Guest slug={slug} api={api} plans={plans.data.plans} onSignedIn={signedIn} notice={notice} />
+          <Guest slug={slug} api={api} plans={plans.data.plans} onSignedIn={signedIn} notice={notice} pollMs={pollMs} />
         )}
       </div>
     </ToastProvider>
@@ -95,8 +100,44 @@ function PlanSummary({ plan }: { plan: PlanInfo }) {
 
 // ------------------------------------------------------------------- signed out
 
-function Guest({ slug, api, plans, onSignedIn, notice }: { slug: string; api: Api; plans: PlanInfo[]; onSignedIn: (t: string) => void; notice: string | null }) {
+function Guest({
+  slug,
+  api,
+  plans,
+  onSignedIn,
+  notice,
+  pollMs,
+}: {
+  slug: string;
+  api: Api;
+  plans: PlanInfo[];
+  onSignedIn: (t: string) => void;
+  notice: string | null;
+  pollMs: number;
+}) {
   const [signingIn, setSigningIn] = useState(false);
+  const [selectedPlan, setSelectedPlan] = useState<PlanInfo | null>(null);
+  const [selectedAccountPlan, setSelectedAccountPlan] = useState<PlanInfo | null>(null);
+  const [voucher, setVoucher] = useState('');
+  const [redeemed, setRedeemed] = useState<{ status: 'active' | 'queued'; expiresAt: string } | null>(null);
+  const [voucherBusy, setVoucherBusy] = useState(false);
+  const [voucherError, setVoucherError] = useState<string | null>(null);
+  const methods = useAsync(() => api.get<{ providers: PaymentMethod[] }>(`/portal/${slug}/payment-methods`), [slug]);
+
+  async function redeem(e: FormEvent) {
+    e.preventDefault();
+    setVoucherBusy(true);
+    setVoucherError(null);
+    try {
+      const result = await api.post<{ subscription: { status: 'active' | 'queued'; expiresAt: string } }>(`/portal/${slug}/guest-redeem`, { code: voucher });
+      setRedeemed(result.subscription);
+    } catch (err) {
+      setVoucherError(customerMessage(err));
+    } finally {
+      setVoucherBusy(false);
+    }
+  }
+
   return (
     <>
       {notice ? <div className="note note-warn">{notice}</div> : null}
@@ -106,23 +147,378 @@ function Guest({ slug, api, plans, onSignedIn, notice }: { slug: string; api: Ap
         <>
           <Card title="Plans">
             {plans.length === 0 ? <p className="muted">No plans are on sale right now.</p> : null}
+            {methods.error ? <div className="note note-bad" role="alert">Could not load payment options. Please refresh and try again.</div> : null}
             {plans.map((p) => (
               <div className="plan-card" key={p.id}>
                 <div>
                   <PlanSummary plan={p} />
                 </div>
+                {p.price > 0 ? (
+                  <Button
+                    onClick={() => p.accountRequired ? setSelectedAccountPlan(p) : setSelectedPlan(p)}
+                    disabled={methods.data === null}
+                  >
+                    {p.accountRequired ? 'Pay with subscriber ID' : 'Buy without an account'}
+                  </Button>
+                ) : null}
               </div>
             ))}
           </Card>
           <Button style={{ width: '100%' }} onClick={() => setSigningIn(true)}>
-            Get started with my phone number
+            Get started with my phone (SMS code)
           </Button>
           <p className="muted" style={{ marginTop: 12, textAlign: 'center' }}>
-            We will send a code to your phone to check it is you.
+            Sign in with an SMS code to manage your account. Short plans can be bought without an account; 30-day and longer plans need a subscriber ID.
           </p>
+          <Card title="Redeem a WiFi voucher">
+            {redeemed ? (
+              <div className="note note-good" role="status">
+                {redeemed.status === 'active' ? 'Voucher activated.' : 'Voucher accepted; your plan will start when the current plan ends.'}{' '}
+                Connect to the WiFi and enter the voucher code as both your hotspot username and password. Reuse it to reconnect until {formatDateTime(redeemed.expiresAt)}.
+              </div>
+            ) : (
+              <form onSubmit={redeem}>
+                <TextField
+                  label="Voucher code"
+                  value={voucher}
+                  onChange={(e) => setVoucher(e.target.value.toUpperCase())}
+                  autoCapitalize="characters"
+                  autoComplete="off"
+                  required
+                />
+                {voucherError ? <div className="note note-bad" role="alert">{voucherError}</div> : null}
+                <Button type="submit" loading={voucherBusy} disabled={voucher.trim().length < 4}>
+                  Activate voucher
+                </Button>
+              </form>
+            )}
+          </Card>
         </>
       )}
+      {selectedPlan ? (
+        <GuestCheckout
+          slug={slug}
+          api={api}
+          plan={selectedPlan}
+          providers={methods.data?.providers ?? []}
+          pollMs={pollMs}
+          onClose={() => setSelectedPlan(null)}
+        />
+      ) : null}
+      {selectedAccountPlan ? (
+        <AccountCheckout
+          slug={slug}
+          api={api}
+          plan={selectedAccountPlan}
+          providers={methods.data?.providers ?? []}
+          pollMs={pollMs}
+          onClose={() => setSelectedAccountPlan(null)}
+        />
+      ) : null}
     </>
+  );
+}
+
+function GuestCheckout({
+  slug,
+  api,
+  plan,
+  providers,
+  pollMs,
+  onClose,
+}: {
+  slug: string;
+  api: Api;
+  plan: PlanInfo;
+  providers: PaymentMethod[];
+  pollMs: number;
+  onClose: () => void;
+}) {
+  const [phone, setPhone] = useState('');
+  const [provider, setProvider] = useState<PaymentMethod['id']>(providers[0]?.id ?? 'mtn_momo');
+  const [paymentId, setPaymentId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const payment = await api.post<{ paymentId: string }>(`/portal/${slug}/guest-purchase`, {
+        planId: plan.id,
+        phone,
+        provider,
+      });
+      setPaymentId(payment.paymentId);
+    } catch (err) {
+      setError(customerMessage(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal title={`Buy ${plan.name}`} onClose={onClose}>
+      {paymentId ? (
+        <GuestPaymentStatus slug={slug} api={api} paymentId={paymentId} phone={phone} plan={plan} pollMs={pollMs} onClose={onClose} />
+      ) : (
+        <form onSubmit={submit}>
+          <p style={{ marginBottom: 8 }}>
+            <strong>{formatMoney(plan.price, plan.currency)}</strong> for {formatDuration(plan.durationMinutes)}.
+          </p>
+          <p className="muted">Enter the number that will approve the Mobile Money request. A one-time WiFi voucher will be sent here after payment.</p>
+          {error ? <div className="note note-bad" role="alert">{error}</div> : null}
+          {providers.length === 0 ? (
+            <div className="note note-warn">Mobile Money is not configured for this WiFi operator yet.</div>
+          ) : (
+            <>
+              <TextField label="Mobile number" placeholder="0772 123 456" inputMode="tel" autoComplete="tel" value={phone} onChange={(e) => setPhone(e.target.value)} required />
+              <SelectField label="Pay with" value={provider} onChange={(e) => setProvider(e.target.value as PaymentMethod['id'])}>
+                {providers.map((method) => <option key={method.id} value={method.id}>{method.name}</option>)}
+              </SelectField>
+            </>
+          )}
+          <div className="actions">
+            {providers.length > 0 ? <Button type="submit" loading={busy}>Send payment request</Button> : null}
+            <Button type="button" variant="secondary" onClick={onClose}>Cancel</Button>
+          </div>
+        </form>
+      )}
+    </Modal>
+  );
+}
+
+function GuestPaymentStatus({
+  slug,
+  api,
+  paymentId,
+  phone,
+  plan,
+  pollMs,
+  onClose,
+}: {
+  slug: string;
+  api: Api;
+  paymentId: string;
+  phone: string;
+  plan: PlanInfo;
+  pollMs: number;
+  onClose: () => void;
+}) {
+  const [status, setStatus] = useState<PayState>('pending');
+  const [accessSmsSent, setAccessSmsSent] = useState(false);
+  const [waitedTooLong, setWaitedTooLong] = useState(false);
+  const [checkError, setCheckError] = useState(false);
+
+  useEffect(() => {
+    if (status !== 'pending' && (status !== 'succeeded' || accessSmsSent)) return;
+    let alive = true;
+    const started = Date.now();
+    async function check() {
+      try {
+        const result = await api.get<{ status: PayState; accessSmsSent: boolean }>(`/portal/${slug}/guest-payments/${paymentId}`);
+        if (alive) {
+          setStatus(result.status);
+          setAccessSmsSent(result.accessSmsSent);
+          setCheckError(false);
+        }
+      } catch {
+        if (alive) setCheckError(true);
+      }
+      if (alive && Date.now() - started > POLL_LIMIT_MS) setWaitedTooLong(true);
+    }
+    void check();
+    const timer = setInterval(() => {
+      if (Date.now() - started > POLL_LIMIT_MS) {
+        clearInterval(timer);
+        setWaitedTooLong(true);
+        return;
+      }
+      void check();
+    }, pollMs);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [accessSmsSent, api, paymentId, pollMs, slug, status]);
+
+  return (
+    <div className="big-status" aria-live="polite">
+      {status === 'pending' ? (
+        <>
+          <h2>Approve the payment on your phone</h2>
+          <p className="muted">We sent a request for {formatMoney(plan.price, plan.currency)}. Enter your Mobile Money PIN to approve it.</p>
+          {checkError ? <p className="note note-warn" role="status">We could not check the payment just now. We will keep trying.</p> : null}
+          {waitedTooLong ? <p>Still waiting. If you approved it, the voucher will be sent once payment is confirmed.</p> : <p><span className="spinner spinner-dark" aria-hidden="true" /> Waiting…</p>}
+        </>
+      ) : null}
+      {status === 'succeeded' ? (
+        <>
+          <h2>Payment received</h2>
+          <p className="muted">
+            {accessSmsSent
+              ? `Your voucher has been sent to ${displayPhone(phone.replace(/\D/g, '').replace(/^0/, '256'))}. Enter it in the voucher box on this billing page to activate it.`
+              : 'Your payment is confirmed. We are sending your voucher by SMS.'}
+          </p>
+        </>
+      ) : null}
+      {status === 'failed' ? <><h2>The payment was not completed</h2><p className="muted">You have not been charged for a plan. You can try again.</p></> : null}
+      {status === 'review' ? <><h2>We are checking your payment</h2><p className="muted">Please contact the WiFi operator and tell them when you paid.</p></> : null}
+      {(status !== 'pending' && (status !== 'succeeded' || accessSmsSent)) || waitedTooLong ? (
+        <div className="actions" style={{ justifyContent: 'center' }}>
+          <Button variant="secondary" onClick={onClose}>Close</Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function AccountCheckout({
+  slug,
+  api,
+  plan,
+  providers,
+  pollMs,
+  onClose,
+}: {
+  slug: string;
+  api: Api;
+  plan: PlanInfo;
+  providers: PaymentMethod[];
+  pollMs: number;
+  onClose: () => void;
+}) {
+  const [accountId, setAccountId] = useState('');
+  const [phone, setPhone] = useState('');
+  const [provider, setProvider] = useState<PaymentMethod['id']>(providers[0]?.id ?? 'mtn_momo');
+  const [paymentId, setPaymentId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const payment = await api.post<{ paymentId: string }>(`/portal/${slug}/account-purchase`, {
+        planId: plan.id,
+        accountId,
+        phone,
+        provider,
+      });
+      setPaymentId(payment.paymentId);
+    } catch (err) {
+      setError(customerMessage(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal title={`Subscribe to ${plan.name}`} onClose={onClose}>
+      {paymentId ? (
+        <AccountPaymentStatus slug={slug} api={api} paymentId={paymentId} plan={plan} pollMs={pollMs} onClose={onClose} />
+      ) : (
+        <form onSubmit={submit}>
+          <p style={{ marginBottom: 8 }}>
+            <strong>{formatMoney(plan.price, plan.currency)}</strong> for {formatDuration(plan.durationMinutes)}.
+          </p>
+          <p className="muted">Enter the subscriber ID and the phone number that should receive the payment prompt. Payment activates the plan on that subscriber account.</p>
+          {error ? <div className="note note-bad" role="alert">{error}</div> : null}
+          {providers.length === 0 ? (
+            <div className="note note-warn">Mobile Money is not configured for this WiFi operator yet.</div>
+          ) : (
+            <>
+              <TextField label="Subscriber account ID" placeholder="fiber45723" value={accountId} onChange={(e) => setAccountId(e.target.value)} autoComplete="off" required />
+              <TextField label="Payer mobile number" placeholder="0772 123 456" inputMode="tel" autoComplete="tel" value={phone} onChange={(e) => setPhone(e.target.value)} required />
+              <SelectField label="Pay with" value={provider} onChange={(e) => setProvider(e.target.value as PaymentMethod['id'])}>
+                {providers.map((method) => <option key={method.id} value={method.id}>{method.name}</option>)}
+              </SelectField>
+            </>
+          )}
+          <div className="actions">
+            {providers.length > 0 ? <Button type="submit" loading={busy}>Send payment request</Button> : null}
+            <Button type="button" variant="secondary" onClick={onClose}>Cancel</Button>
+          </div>
+        </form>
+      )}
+    </Modal>
+  );
+}
+
+function AccountPaymentStatus({
+  slug,
+  api,
+  paymentId,
+  plan,
+  pollMs,
+  onClose,
+}: {
+  slug: string;
+  api: Api;
+  paymentId: string;
+  plan: PlanInfo;
+  pollMs: number;
+  onClose: () => void;
+}) {
+  const [status, setStatus] = useState<PayState>('pending');
+  const [waitedTooLong, setWaitedTooLong] = useState(false);
+  const [checkError, setCheckError] = useState(false);
+
+  useEffect(() => {
+    if (status !== 'pending') return;
+    let alive = true;
+    const started = Date.now();
+    async function check() {
+      try {
+        const result = await api.get<{ status: PayState }>(`/portal/${slug}/account-payments/${paymentId}`);
+        if (alive) {
+          setStatus(result.status);
+          setCheckError(false);
+        }
+      } catch {
+        if (alive) setCheckError(true);
+      }
+      if (alive && Date.now() - started > POLL_LIMIT_MS) setWaitedTooLong(true);
+    }
+    void check();
+    const timer = setInterval(() => {
+      if (Date.now() - started > POLL_LIMIT_MS) {
+        clearInterval(timer);
+        setWaitedTooLong(true);
+        return;
+      }
+      void check();
+    }, pollMs);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [api, paymentId, pollMs, slug, status]);
+
+  return (
+    <div className="big-status" aria-live="polite">
+      {status === 'pending' ? (
+        <>
+          <h2>Approve the payment on your phone</h2>
+          <p className="muted">We sent a request for {formatMoney(plan.price, plan.currency)}. Enter your Mobile Money PIN to approve it.</p>
+          {checkError ? <p className="note note-warn" role="status">We could not check the payment just now. We will keep trying.</p> : null}
+          {waitedTooLong ? <p>Still waiting. If you approved it, the plan will activate once payment is confirmed.</p> : <p><span className="spinner spinner-dark" aria-hidden="true" /> Waiting…</p>}
+        </>
+      ) : null}
+      {status === 'succeeded' ? (
+        <>
+          <h2>Payment received</h2>
+          <p className="muted">The {plan.name} plan is active or queued on the subscriber account. The subscriber can reconnect with their existing WiFi login.</p>
+        </>
+      ) : null}
+      {status === 'failed' ? <><h2>The payment was not completed</h2><p className="muted">You have not been charged for a plan. You can try again.</p></> : null}
+      {status === 'review' ? <><h2>We are checking your payment</h2><p className="muted">Please contact the WiFi operator and tell them when you paid.</p></> : null}
+      {(status !== 'pending' || waitedTooLong) ? (
+        <div className="actions" style={{ justifyContent: 'center' }}>
+          <Button variant="secondary" onClick={onClose}>Close</Button>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -219,8 +615,10 @@ function Login({ slug, api, onDone, onBack }: { slug: string; api: Api; onDone: 
 function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string; api: Api; plans: PlanInfo[]; operator: string; onSignOut: () => void; pollMs: number }) {
   const toast = useToast();
   const me = useAsync(() => api.get<Me>(`/portal/${slug}/me`), []);
+  const methods = useAsync(() => api.get<{ providers: PaymentMethod[] }>(`/portal/${slug}/payment-methods`), [slug]);
   const [now, setNow] = useState(() => new Date());
   const [confirming, setConfirming] = useState<PlanInfo | null>(null);
+  const [accountPlan, setAccountPlan] = useState<PlanInfo | null>(null);
   const [paying, setPaying] = useState<{ paymentId: string; plan: PlanInfo } | null>(() => {
     try {
       const raw = window.sessionStorage.getItem(payKey(slug));
@@ -355,6 +753,7 @@ function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string;
 
       <Card title="Choose a plan">
         {plans.length === 0 ? <p className="muted">No plans are on sale right now.</p> : null}
+        {methods.error ? <div className="note note-bad" role="alert">Could not load payment options. Please refresh and try again.</div> : null}
         {plans.map((p) => (
           <div className="plan-card" key={p.id}>
             <div>
@@ -362,10 +761,11 @@ function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string;
             </div>
             <Button
               loading={busyPlan === p.id}
+              disabled={p.price > 0 && p.accountRequired && methods.data === null}
               aria-label={p.price === 0 ? `Try ${p.name} free` : `Buy ${p.name}`}
-              onClick={() => (p.price === 0 ? buy(p) : setConfirming(p))}
+              onClick={() => (p.price === 0 ? buy(p) : p.accountRequired ? setAccountPlan(p) : setConfirming(p))}
             >
-              {p.price === 0 ? 'Try free' : 'Buy'}
+              {p.price === 0 ? 'Try free' : p.accountRequired ? 'Subscriber ID' : 'Buy'}
             </Button>
           </div>
         ))}
@@ -402,6 +802,19 @@ function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string;
             </Button>
           </div>
         </Modal>
+      ) : null}
+      {accountPlan ? (
+        <AccountCheckout
+          slug={slug}
+          api={api}
+          plan={accountPlan}
+          providers={methods.data?.providers ?? []}
+          pollMs={pollMs}
+          onClose={() => {
+            setAccountPlan(null);
+            me.reload();
+          }}
+        />
       ) : null}
     </>
   );

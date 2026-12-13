@@ -3,14 +3,24 @@ import { createPgDb } from '../../dist/db.js';
 import { reconcilePendingPayments } from '../../dist/domain/reconcile.js';
 import { parseSecretsKey } from '../../dist/domain/secrets.js';
 import { advanceSubscriptions } from '../../dist/domain/subscriptions.js';
+import { AfricasTalkingSender, ConsoleSmsSender } from '../../dist/sms.js';
 
 export async function handler() {
   const config = loadConfig();
   const db = createPgDb(config.databaseUrl);
+  const sms =
+    config.sms.provider === 'africastalking'
+      ? new AfricasTalkingSender({
+          username: config.sms.username!,
+          apiKey: config.sms.apiKey!,
+          senderId: config.sms.senderId,
+          sandbox: config.sms.sandbox,
+        })
+      : new ConsoleSmsSender();
 
   try {
     const subscriptions = await advanceSubscriptions(db);
-    const payments = await reconcilePendingPayments(db, { secretsKey: parseSecretsKey(config.secretsKey) });
+    const payments = await reconcilePendingPayments(db, { secretsKey: parseSecretsKey(config.secretsKey), sms });
     console.log({ subscriptions, payments }, 'scheduled maintenance completed');
     return { statusCode: 200, body: 'Maintenance completed' };
   } finally {

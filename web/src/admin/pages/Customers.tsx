@@ -23,6 +23,7 @@ interface CustomerRow {
   id: string;
   phone: string;
   name: string | null;
+  accountId: string | null;
   createdAt: string;
   activePlan: string | null;
   activeUntil: string | null;
@@ -31,6 +32,7 @@ interface Detail {
   id: string;
   phone: string;
   name: string | null;
+  accountId: string | null;
   createdAt: string;
   subscriptions: Array<{ id: string; status: string; startsAt: string; expiresAt: string; source: string; plan: string }>;
 }
@@ -72,6 +74,7 @@ export function Customers() {
                     <tr>
                       <th>Phone</th>
                       <th>Name</th>
+                      <th>Subscriber ID</th>
                       <th>Plan now</th>
                       <th>Until</th>
                     </tr>
@@ -85,6 +88,7 @@ export function Customers() {
                           </button>
                         </td>
                         <td>{c.name ?? <span className="muted">No name</span>}</td>
+                        <td>{c.accountId ?? <span className="muted">Not assigned</span>}</td>
                         <td>{c.activePlan ? <Badge tone="good">{c.activePlan}</Badge> : <span className="muted">None</span>}</td>
                         <td>{c.activeUntil ? formatDateTime(c.activeUntil) : <span className="muted">-</span>}</td>
                       </tr>
@@ -121,6 +125,7 @@ function AddCustomer({ onClose }: { onClose: () => void }) {
   const { api } = useAuth();
   const [phone, setPhone] = useState('');
   const [name, setName] = useState('');
+  const [accountId, setAccountId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<{ phone: string; hotspotPassword: string; created: boolean } | null>(null);
@@ -130,7 +135,11 @@ function AddCustomer({ onClose }: { onClose: () => void }) {
     setBusy(true);
     setError(null);
     try {
-      setResult(await api.post('/v1/customers', { phone, ...(name.trim() ? { name: name.trim() } : {}) }));
+      setResult(await api.post('/v1/customers', {
+        phone,
+        ...(name.trim() ? { name: name.trim() } : {}),
+        ...(accountId.trim() ? { accountId: accountId.trim() } : {}),
+      }));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -171,6 +180,7 @@ function AddCustomer({ onClose }: { onClose: () => void }) {
           ) : null}
           <TextField label="Phone number" placeholder="0772 123 456" value={phone} onChange={(e) => setPhone(e.target.value)} inputMode="tel" required />
           <TextField label="Name (optional)" value={name} onChange={(e) => setName(e.target.value)} />
+          <TextField label="Subscriber account ID (optional)" hint="For example, fiber45723. Used for 30-day and longer plans." value={accountId} onChange={(e) => setAccountId(e.target.value)} autoComplete="off" />
           <div className="actions">
             <Button type="submit" loading={busy}>
               Add customer
@@ -216,6 +226,8 @@ function CustomerDetail({ id, onClose }: { id: string; onClose: () => void }) {
             <p className="muted" style={{ marginBottom: 16 }}>
               {c.name ?? 'No name'} · joined {formatDateTime(c.createdAt, true)}
             </p>
+
+            {can('customers:write') ? <AccountIdEditor key={c.accountId ?? ''} id={id} accountId={c.accountId} onSaved={detail.reload} /> : null}
 
             {can('subscriptions:write') ? (
               <Card title="Give a plan">
@@ -311,5 +323,43 @@ function CustomerDetail({ id, onClose }: { id: string; onClose: () => void }) {
         )}
       </Async>
     </Modal>
+  );
+}
+
+function AccountIdEditor({ id, accountId, onSaved }: { id: string; accountId: string | null; onSaved: () => void }) {
+  const { api } = useAuth();
+  const toast = useToast();
+  const [value, setValue] = useState(accountId ?? '');
+  const [busy, setBusy] = useState(false);
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await api.patch(`/v1/customers/${id}`, { accountId: value.trim() || null });
+      toast('Subscriber account ID saved');
+      onSaved();
+    } catch (err) {
+      toast(errorMessage(err), 'bad');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card title="Subscriber account">
+      <form onSubmit={save}>
+        <TextField
+          label="Account ID"
+          hint="Unique per operator; used for 30-, 90-, and 365-day plans."
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          autoComplete="off"
+        />
+        <Button type="submit" loading={busy} disabled={value.trim() === (accountId ?? '')}>
+          Save account ID
+        </Button>
+      </form>
+    </Card>
   );
 }
