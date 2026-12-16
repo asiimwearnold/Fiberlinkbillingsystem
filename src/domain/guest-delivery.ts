@@ -1,5 +1,9 @@
 import type { Db } from '../db.js';
+import { audit } from './audit.js';
 import type { SmsSender } from '../sms.js';
+
+/** After this many failed tries we stop texting a number and leave it for a person to look at. */
+export const MAX_GUEST_SMS_ATTEMPTS = 10;
 
 export async function sendGuestAccessToken(db: Db, sms: SmsSender, paymentId: string): Promise<boolean> {
   const claim = await db.query<{ id: string }>(
@@ -8,9 +12,10 @@ export async function sendGuestAccessToken(db: Db, sms: SmsSender, paymentId: st
             guest_access_sms_attempts = guest_access_sms_attempts + 1
       where id = $1 and guest_checkout and status = 'succeeded'
         and guest_access_sms_sent_at is null
+        and guest_access_sms_attempts < $2
         and (guest_access_sms_claimed_at is null or guest_access_sms_claimed_at < now() - interval '2 minutes')
       returning id`,
-    [paymentId],
+    [paymentId, MAX_GUEST_SMS_ATTEMPTS],
   );
   if (!claim.rows[0]) {
     const state = await db.query<{ guest_checkout: boolean; sent_at: Date | null }>(
@@ -52,10 +57,23 @@ export async function sendGuestAccessToken(db: Db, sms: SmsSender, paymentId: st
     if (sent.rowCount !== 1) throw new Error('Could not record guest access SMS delivery');
     return true;
   } catch (error) {
-    await db.query(
-      'update payments set guest_access_sms_claimed_at = null where id = $1 and guest_access_sms_sent_at is null',
+    const state = await db.query<{ tenant_id: string; attempts: number }>(
+      `update payments set guest_access_sms_claimed_at = null
+        where id = $1 and guest_access_sms_sent_at is null
+        returning tenant_id, guest_access_sms_attempts as attempts`,
       [paymentId],
     );
+    const row = state.rows[0];
+    if (row && row.attempts >= MAX_GUEST_SMS_ATTEMPTS) {
+      // Leave a trace so the operator can contact the customer by hand.
+      await audit(db, {
+        tenantId: row.tenant_id,
+        actorType: 'system',
+        action: 'payment.guest_sms_gave_up',
+        entity: 'payment',
+        entityId: paymentId,
+      }).catch(() => undefined);
+    }
     throw error;
   }
 }
@@ -67,7 +85,9 @@ export async function retryGuestAccessSms(
   const pending = await db.query<{ id: string }>(
     `select id from payments
       where guest_checkout and status = 'succeeded' and guest_access_sms_sent_at is null
+        and guest_access_sms_attempts < $1
       order by created_at limit 50`,
+    [MAX_GUEST_SMS_ATTEMPTS],
   );
   let sent = 0;
   const failures: Array<{ paymentId: string; error: unknown }> = [];

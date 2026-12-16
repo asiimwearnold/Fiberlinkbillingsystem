@@ -20,6 +20,7 @@ export const PERMISSIONS = [
   'staff:manage',
   'apikeys:manage',
   'settings:manage',
+  'routers:manage',
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
@@ -33,7 +34,7 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
 };
 
 /** API keys may never hold these, so a leaked key cannot create more keys or staff. */
-export const KEY_FORBIDDEN: Permission[] = ['staff:manage', 'apikeys:manage', 'settings:manage'];
+export const KEY_FORBIDDEN: Permission[] = ['staff:manage', 'apikeys:manage', 'settings:manage', 'routers:manage'];
 
 export const hashPassword = (pw: string) => bcrypt.hash(pw, 10);
 export const verifyPassword = (pw: string, hash: string) => bcrypt.compare(pw, hash);

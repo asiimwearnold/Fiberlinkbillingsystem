@@ -1,6 +1,7 @@
 import { loadConfig } from '../../dist/config.js';
 import { createPgDb } from '../../dist/db.js';
 import { reconcilePendingPayments } from '../../dist/domain/reconcile.js';
+import { sendExpiryReminders } from '../../dist/domain/reminders.js';
 import { parseSecretsKey } from '../../dist/domain/secrets.js';
 import { advanceSubscriptions } from '../../dist/domain/subscriptions.js';
 import { AfricasTalkingSender, ConsoleSmsSender } from '../../dist/sms.js';
@@ -21,7 +22,8 @@ export async function handler() {
   try {
     const subscriptions = await advanceSubscriptions(db);
     const payments = await reconcilePendingPayments(db, { secretsKey: parseSecretsKey(config.secretsKey), sms });
-    console.log({ subscriptions, payments }, 'scheduled maintenance completed');
+    const reminders = await sendExpiryReminders(db, sms, { publicBaseUrl: config.publicBaseUrl });
+    console.log({ subscriptions, payments, reminders }, 'scheduled maintenance completed');
     return { statusCode: 200, body: 'Maintenance completed' };
   } finally {
     await db.close();

@@ -39,6 +39,26 @@ import { maskSecret, parseSecretsKey } from '../domain/secrets.js';
 import { radiusUsername } from '../domain/radius.js';
 import { createPlan, listPlans, updatePlan } from '../domain/plans.js';
 import { revenueDaily, summary } from '../domain/reports.js';
+import {
+  MAX_REMINDERS_PER_OPERATOR_PER_DAY,
+  MIN_REMINDER_PLAN_MINUTES,
+  REMINDER_HOUR_CHOICES,
+  getReminderSettings,
+  saveReminderSettings,
+  setCustomerReminders,
+} from '../domain/reminders.js';
+import {
+  RADIUS_SERVER_ADDRESS,
+  createRouter,
+  createSite,
+  deleteRouter,
+  deleteSite,
+  listRouters,
+  listSites,
+  mikrotikCommands,
+  requestRadiusReload,
+  rotateRouterSecret,
+} from '../domain/routers.js';
 import { radiusTraffic } from '../domain/traffic.js';
 import { activatePlan, cancelSubscription } from '../domain/subscriptions.js';
 import { createVoucherBatch, redeemPaymentVoucher, redeemVoucher } from '../domain/vouchers.js';
@@ -72,6 +92,10 @@ export interface BuildOptions {
   loginRateLimit?: number;
   portalRateLimit?: number;
   platformRateLimit?: number;
+  /** Most payment prompts per hour that visitors who are not signed in can trigger for one operator. */
+  publicPaymentPromptsPerHour?: number;
+  /** File the server writes to when routers change, so a small service can reload FreeRADIUS. */
+  radiusReloadFile?: string;
   /** Folder holding the built dashboard and portal (admin.html, portal.html, assets/). Omit to serve the API only. */
   webRoot?: string;
 }
@@ -395,7 +419,17 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
         where s.customer_id = $1 and s.tenant_id = $2 order by s.starts_at desc limit 20`,
       [id, req.auth.tenantId],
     );
-    return { ...publicCustomer(c), subscriptions: subs.rows };
+    return { ...publicCustomer(c), remindersEnabled: c.reminders_enabled, subscriptions: subs.rows };
+  });
+
+  app.put('/v1/customers/:id/reminders', { preHandler: guard('customers:write') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const body = z.object({ enabled: z.boolean() }).parse(req.body);
+    return db.tx(async (q) => {
+      await setCustomerReminders(q, req.auth.tenantId, id, body.enabled);
+      await audit(q, { ...actor(req.auth), action: 'customer.reminders.update', entity: 'customer', entityId: id, meta: { enabled: body.enabled } });
+      return { enabled: body.enabled };
+    });
   });
 
   app.patch('/v1/customers/:id', { preHandler: guard('customers:write') }, async (req) => {
@@ -535,6 +569,84 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
       [req.auth.tenantId, limit, offset],
     );
     return { entries: r.rows };
+  });
+
+  // ------------------------------------------------------------ sites & routers
+
+  app.get('/v1/sites', { preHandler: guard('routers:manage') }, async (req) => ({ sites: await listSites(db, req.auth.tenantId) }));
+
+  app.post('/v1/sites', { preHandler: guard('routers:manage') }, async (req, reply) => {
+    const body = z.object({ name: z.string().trim().min(1).max(80), notes: z.string().max(300).optional() }).parse(req.body);
+    const id = await db.tx(async (q) => {
+      const siteId = await createSite(q, req.auth.tenantId, body);
+      await audit(q, { ...actor(req.auth), action: 'site.create', entity: 'site', entityId: siteId, meta: { name: body.name } });
+      return siteId;
+    });
+    return reply.status(201).send({ id });
+  });
+
+  app.delete('/v1/sites/:id', { preHandler: guard('routers:manage') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    await db.tx(async (q) => {
+      await deleteSite(q, req.auth.tenantId, id);
+      await audit(q, { ...actor(req.auth), action: 'site.delete', entity: 'site', entityId: id });
+    });
+    return { id, deleted: true };
+  });
+
+  app.get('/v1/routers', { preHandler: guard('routers:manage') }, async (req) => ({
+    routers: await listRouters(db, req.auth.tenantId),
+    serverAddress: RADIUS_SERVER_ADDRESS,
+    realm: `${req.auth.tenantSlug}.wifi`,
+  }));
+
+  app.post('/v1/routers', { preHandler: guard('routers:manage') }, async (req, reply) => {
+    const body = z
+      .object({ name: z.string().trim().min(1).max(60), nasIp: z.string().trim(), siteId: z.string().uuid().nullable().optional() })
+      .parse(req.body);
+    const tenant = { id: req.auth.tenantId, slug: req.auth.tenantSlug };
+    const made = await db.tx(async (q) => {
+      const r = await createRouter(q, tenant, body);
+      await audit(q, { ...actor(req.auth), action: 'router.create', entity: 'router', entityId: r.id, meta: { name: body.name, nasIp: body.nasIp } });
+      return r;
+    });
+    const reloadRequested = await requestRadiusReload(opts.radiusReloadFile);
+    // The secret is shown only now. It is not stored anywhere the dashboard can read it back.
+    return reply.status(201).send({
+      id: made.id,
+      secret: made.secret,
+      radiusApplied: made.radiusApplied,
+      reloadRequested,
+      commands: mikrotikCommands({ slug: tenant.slug, nasIp: body.nasIp, secret: made.secret }),
+    });
+  });
+
+  app.post('/v1/routers/:id/rotate-secret', { preHandler: guard('routers:manage') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const tenant = { id: req.auth.tenantId, slug: req.auth.tenantSlug };
+    const out = await db.tx(async (q) => {
+      const r = await rotateRouterSecret(q, tenant, id);
+      await audit(q, { ...actor(req.auth), action: 'router.rotate_secret', entity: 'router', entityId: id });
+      return r;
+    });
+    const reloadRequested = await requestRadiusReload(opts.radiusReloadFile);
+    return {
+      secret: out.secret,
+      radiusApplied: out.radiusApplied,
+      reloadRequested,
+      commands: mikrotikCommands({ slug: tenant.slug, nasIp: out.nasIp, secret: out.secret }),
+    };
+  });
+
+  app.delete('/v1/routers/:id', { preHandler: guard('routers:manage') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const tenant = { id: req.auth.tenantId, slug: req.auth.tenantSlug };
+    await db.tx(async (q) => {
+      await deleteRouter(q, tenant, id);
+      await audit(q, { ...actor(req.auth), action: 'router.delete', entity: 'router', entityId: id });
+    });
+    await requestRadiusReload(opts.radiusReloadFile);
+    return { id, deleted: true };
   });
 
   // ------------------------------------------------------------------- staff
@@ -709,6 +821,24 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
     });
   });
 
+  app.get('/v1/settings/reminders', { preHandler: guard('settings:manage') }, async (req) => ({
+    ...(await getReminderSettings(db, req.auth.tenantId)),
+    hourChoices: REMINDER_HOUR_CHOICES,
+    minPlanDays: MIN_REMINDER_PLAN_MINUTES / 1440,
+    dailyLimit: MAX_REMINDERS_PER_OPERATOR_PER_DAY,
+  }));
+
+  app.put('/v1/settings/reminders', { preHandler: guard('settings:manage') }, async (req) => {
+    const body = z
+      .object({ enabled: z.boolean(), hours: z.number().int().refine((h) => (REMINDER_HOUR_CHOICES as readonly number[]).includes(h), 'Choose 12, 24, 48 or 72 hours') })
+      .parse(req.body);
+    await db.tx(async (q) => {
+      await saveReminderSettings(q, req.auth.tenantId, body);
+      await audit(q, { ...actor(req.auth), action: 'settings.reminders.update', entity: 'settings', entityId: 'reminders', meta: body });
+    });
+    return body;
+  });
+
   app.get('/v1/payments', { preHandler: guard('customers:read') }, async (req) => {
     const { limit, offset } = pagination.parse(req.query);
     const { status } = z.object({ status: z.enum(['pending', 'succeeded', 'failed', 'review']).optional() }).parse(req.query);
@@ -750,6 +880,21 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
   }
 
   const slugParam = z.object({ slug: z.string().min(2).max(30) });
+
+  // Guest and subscriber-account checkouts send a payment prompt to a phone nobody has verified,
+  // so cap how many one operator can send per hour. This stops the system being used to spam
+  // strangers' phones, and protects the operator's standing with the mobile money provider.
+  async function checkPublicPromptBudget(tenantId: string) {
+    const limit = opts.publicPaymentPromptsPerHour ?? 200;
+    const r = await db.query<{ n: number }>(
+      `select count(*)::int as n from payments
+        where tenant_id = $1 and (guest_checkout or account_checkout) and created_at > now() - interval '1 hour'`,
+      [tenantId],
+    );
+    if (r.rows[0]!.n >= limit) {
+      throw new AppError(429, 'too_many_requests', 'Payments are very busy right now. Please try again in a few minutes.');
+    }
+  }
 
   app.get('/portal/:slug/plans', { config: portalLimit(60) }, async (req) => {
     const t = await portalTenant(slugParam.parse(req.params).slug);
@@ -817,8 +962,17 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
       hotspot: activeVoucher.rows[0]
         ? { username: activeVoucher.rows[0].code, password: activeVoucher.rows[0].code }
         : { username: c.phone, password: c.hotspot_password, networkUser: radiusUsername(t.slug, c.phone) },
+      reminders: c.reminders_enabled,
       subscriptions: subs.rows,
     };
+  });
+
+  app.post('/portal/:slug/preferences', { config: portalLimit(30) }, async (req) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const c = await portalCustomer(req, t.id);
+    const body = z.object({ reminders: z.boolean() }).parse(req.body);
+    await setCustomerReminders(db, t.id, c.id, body.reminders);
+    return { reminders: body.reminders };
   });
 
   app.post('/portal/:slug/purchase', { config: portalLimit(15) }, async (req, reply) => {
@@ -894,6 +1048,7 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
 
     const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl, body.provider);
     if (!provider) throw new AppError(503, 'payments_unavailable', 'Mobile money payments are not available right now');
+    await checkPublicPromptBudget(t.id);
 
     const { customer, created } = await findOrCreateCustomer(db, t.id, phone);
     if (created) {
@@ -967,6 +1122,7 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
 
     const provider = await loadProvider(db, secretsKey, t.id, opts.fetchImpl, body.provider);
     if (!provider) throw new AppError(503, 'payments_unavailable', 'Mobile money payments are not available right now');
+    await checkPublicPromptBudget(t.id);
     const pending = await db.query<{ n: number }>(
       `select count(*)::int as n from payments
         where customer_id = $1 and status = 'pending' and created_at > now() - interval '10 minutes'`,

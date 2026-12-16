@@ -36,6 +36,8 @@ const EMPTY_REPORT = {
     trafficBytes30d: number;
     lastSeen: Date | string;
     recentlySeen: boolean;
+    name?: string | null;
+    site?: string | null;
   }>,
   recentSessions: [] as Array<{
     username: string;
@@ -92,8 +94,13 @@ export async function radiusTraffic(q: Queryable, tenantId: string) {
            ${inputBytes} as input_bytes,
            ${outputBytes} as output_bytes
       from radacct r
-      join customers c on r.username = c.phone || '@' || $2 || '.wifi'
-     where c.tenant_id = $1`;
+      join (
+        -- Everything this operator's customers log in as: their phone number, or a voucher
+        -- code issued after a guest payment.
+        select c.phone || '@' || $2 || '.wifi' as username from customers c where c.tenant_id = $1
+        union
+        select v.code || '@' || $2 || '.wifi' from vouchers v where v.tenant_id = $1 and v.payment_id is not null
+      ) u on u.username = r.username`;
   const params = [tenantId, slug];
 
   const totals = await q.query<{
@@ -137,6 +144,12 @@ export async function radiusTraffic(q: Queryable, tenantId: string) {
     params,
   );
   const t = totals.rows[0]!;
+  // Routers the operator registered get their own names (and site) in the report.
+  const known = await q.query<{ nas_ip: string; name: string; site: string | null }>(
+    `select r.nas_ip, r.name, s.name as site from routers r left join sites s on s.id = r.site_id where r.tenant_id = $1`,
+    [tenantId],
+  );
+  const byIp = new Map(known.rows.map((r) => [r.nas_ip, r]));
 
   return {
     state: 'ready' as const,
@@ -153,6 +166,8 @@ export async function radiusTraffic(q: Queryable, tenantId: string) {
       trafficBytes30d: r.traffic_bytes_30d,
       lastSeen: r.last_seen,
       recentlySeen: r.recently_seen,
+      name: byIp.get(r.nas_ip)?.name ?? null,
+      site: byIp.get(r.nas_ip)?.site ?? null,
     })),
     recentSessions: sessionRows.rows.map((r) => ({
       username: r.username,

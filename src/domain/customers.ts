@@ -10,6 +10,7 @@ export interface CustomerRow {
   name: string | null;
   account_id: string | null;
   hotspot_password: string;
+  reminders_enabled: boolean;
   created_at: Date;
 }
 

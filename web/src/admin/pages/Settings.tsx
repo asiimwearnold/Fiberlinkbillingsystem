@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { errorMessage } from '../../shared/api';
-import { Async, Badge, Button, Card, CheckField, ConfirmButton, TextField, useAsync, useToast } from '../../shared/ui';
+import { Async, Badge, Button, Card, CheckField, ConfirmButton, SelectField, TextField, useAsync, useToast } from '../../shared/ui';
 import { useAuth } from '../auth';
 
 interface MomoState {
@@ -83,7 +83,61 @@ export function Settings() {
           )}
         </Async>
       </Card>
+      <ReminderSettings />
     </>
+  );
+}
+
+function ReminderSettings() {
+  const { api } = useAuth();
+  const toast = useToast();
+  const state = useAsync(() => api.get<{ enabled: boolean; hours: number; hourChoices: number[]; minPlanDays: number; dailyLimit: number }>('/v1/settings/reminders'), []);
+  return (
+    <Card title="Renewal reminders">
+      <Async state={state}>
+        {(d) => <ReminderForm initial={d} onSaved={() => { toast('Reminder settings saved'); state.reload(); }} />}
+      </Async>
+    </Card>
+  );
+}
+
+function ReminderForm({ initial, onSaved }: { initial: { enabled: boolean; hours: number; hourChoices: number[]; minPlanDays: number; dailyLimit: number }; onSaved: () => void }) {
+  const { api } = useAuth();
+  const [enabled, setEnabled] = useState(initial.enabled);
+  const [hours, setHours] = useState(String(initial.hours));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await api.put('/v1/settings/reminders', { enabled, hours: Number(hours) });
+      onSaved();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <form onSubmit={submit}>
+      {error ? <div className="note note-bad" role="alert">{error}</div> : null}
+      <CheckField
+        label="Text customers before their plan ends"
+        hint={`Only for paid plans of ${initial.minPlanDays} days or longer, and only if the customer has not already lined up another plan. Each text is a normal SMS charged to your SMS account, and at most ${initial.dailyLimit} are sent a day.`}
+        checked={enabled}
+        onChange={(e) => setEnabled(e.target.checked)}
+      />
+      <SelectField label="How long before the plan ends" value={hours} onChange={(e) => setHours(e.target.value)} disabled={!enabled}>
+        {initial.hourChoices.map((h) => (
+          <option key={h} value={h}>{h} hours before</option>
+        ))}
+      </SelectField>
+      <div className="actions">
+        <Button type="submit" loading={busy}>Save reminders</Button>
+      </div>
+    </form>
   );
 }
 

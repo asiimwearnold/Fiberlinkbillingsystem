@@ -9,6 +9,7 @@ import { Customers } from './pages/Customers';
 import { Overview } from './pages/Overview';
 import { Payments } from './pages/Payments';
 import { Plans } from './pages/Plans';
+import { Routers } from './pages/Routers';
 import { Settings } from './pages/Settings';
 import { Team } from './pages/Team';
 import { Traffic } from './pages/Traffic';
@@ -20,6 +21,7 @@ const NAV: Array<{ path: string; label: string; permission: string; page: () => 
   { path: '/', label: 'Overview', permission: 'reports:read', page: Overview },
   { path: '/customers', label: 'Customers', permission: 'customers:read', page: Customers },
   { path: '/traffic', label: 'Traffic', permission: 'traffic:read', page: Traffic },
+  { path: '/routers', label: 'Routers', permission: 'routers:manage', page: Routers },
   { path: '/plans', label: 'Plans', permission: 'plans:read', page: Plans },
   { path: '/vouchers', label: 'Vouchers', permission: 'vouchers:read', page: Vouchers },
   { path: '/payments', label: 'Payments', permission: 'customers:read', page: Payments },

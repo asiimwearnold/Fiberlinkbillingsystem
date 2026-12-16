@@ -22,6 +22,9 @@ export async function createTestDb(): Promise<Db> {
           async query(text, params) {
             return toResult(await t.query(text, params as any[]));
           },
+          async exec(sql) {
+            await t.exec(sql);
+          },
         };
         return fn(q);
       });

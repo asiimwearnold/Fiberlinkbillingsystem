@@ -7,13 +7,13 @@ export interface QueryResult<T> {
 
 export interface Queryable {
   query<T = any>(text: string, params?: unknown[]): Promise<QueryResult<T>>;
+  /** Run a script with several statements and no parameters (used for migrations). */
+  exec(sql: string): Promise<void>;
 }
 
 export interface Db extends Queryable {
   /** Run several statements in one transaction. Rolls back if fn throws. */
   tx<T>(fn: (q: Queryable) => Promise<T>): Promise<T>;
-  /** Run a script with several statements and no parameters (used for migrations). */
-  exec(sql: string): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -35,6 +35,9 @@ export function createPgDb(connectionString: string): Db {
           async query<R>(text: string, params?: unknown[]) {
             const r = await client.query(text, params as any[]);
             return { rows: r.rows as R[], rowCount: r.rowCount ?? r.rows.length };
+          },
+          async exec(sql: string) {
+            await client.query(sql);
           },
         };
         const out = await fn(q);

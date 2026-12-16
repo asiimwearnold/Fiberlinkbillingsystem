@@ -11,7 +11,9 @@ Multi-tenant billing core for WiFi hotspot operators, as described in the bluepr
 - **Dashboard:** overview with money received and plans running (the read-only investor role sees only this page), customers (search, add, give or cancel a plan, reset a WiFi password), plans, vouchers (create and print), payments (including ones held for checking), team and roles, API keys, MTN settings, and the activity log. Each person sees only the pages their role allows.
 - **Customer portal:** account holders can use SMS verification, free trials, plan status, and voucher redemption. Guests can buy short-term plans with MTN Mobile Money without an account or OTP; after confirmed payment, they receive a one-time voucher by SMS, redeem it on the billing page, then use that code as both hotspot username and password. Plans of 30 days or longer require an operator-assigned subscriber account ID and a payer phone number; payment activates the plan on that subscriber account. Common plan terms include 30, 90, and 365 days, with custom durations still available.
 
-**Not built yet:** Airtel Money (the official developer portal requires sign-in to access its API collection; payment endpoints are not guessed), router and site management screens, translations (English only for now), and the PHPNuxBill importer (it needs a real export from your pilot to be written correctly).
+**Routers and sites (new):** the dashboard's Routers page registers each router with its own generated secret (shown once), records it for FreeRADIUS, shows the commands to paste into the MikroTik, groups routers into sites, shows when each last reported, and names routers on the Traffic page. A router address can belong to only one operator. On a server with the installer's setup, FreeRADIUS restarts itself when the list changes (FreeRADIUS reads its router list only at start-up); elsewhere, run `sudo systemctl restart freeradius` after changes. On preview sites without FreeRADIUS, routers are recorded but cannot log customers in.
+
+**Not built yet:** Airtel Money (the official developer portal requires sign-in to access its API collection; payment endpoints are not guessed), translations (English only for now), and the PHPNuxBill importer (it needs a real export from your pilot to be written correctly).
 
 The dashboard is a small React app (Vite), not Next.js as first suggested. Both screens sit behind a login or a phone check and need no search-engine visibility, and a static build lets the API serve them itself: one service, no cross-site settings, nothing extra to deploy. The screens can be moved into Next.js later if you want server rendering.
 
@@ -26,7 +28,7 @@ The dashboard is a small React app (Vite), not Next.js as first suggested. Both 
 ```bash
 unzip billing-platform.zip && cd billing-platform
 sudo DOMAIN=billing.example.com deploy/install-platform.sh install    # omit DOMAIN to skip HTTPS
-sudo deploy/install-platform.sh add-router bakuli-hub 10.77.0.2 YOUR-SHARED-SECRET
+sudo deploy/install-platform.sh add-router bakuli-hub 10.77.0.2 YOUR-SHARED-SECRET   # or add routers in the dashboard: Routers page
 sudo deploy/install-platform.sh status
 ```
 
@@ -154,7 +156,28 @@ test/              Automated tests
 | Role | Can do |
 |---|---|
 | owner | Everything, including team, API keys and payment settings |
-| manager | Everything except team, API keys and payment settings |
+| manager | Everything except team, API keys and payment settings (managers can manage routers and see traffic) |
 | support | Customers, giving plans, reading plans and vouchers |
 | agent | Selling vouchers (sees only their own) |
 | viewer | Totals report only, no customer details (the investor view) |
+
+## Renewal reminders
+
+Customers on longer paid plans get one SMS shortly before the plan ends, with a link to renew. This brings back customers you already have.
+
+- **Off by default.** The owner turns it on under Settings, Renewal reminders, and chooses how long before the end (12, 24, 48 or 72 hours). Every text is a normal SMS charged to your SMS account.
+- **Who gets one:** customers whose paid plan lasts 3 days or more, who have not already lined up another plan, and who have not switched reminders off. Never for free plans or hourly and daily plans, and never in the first half of a short plan. One text per plan period.
+- **Opt-out:** customers can switch reminders off themselves on the customer page, and staff can switch them off for a customer from the customer's details.
+- **Limits:** a failing text is retried 3 times, then left for a person (an activity-log entry is written). At most 500 reminders per operator per 24 hours.
+- **How it runs:** inside the same maintenance job as expiry and payment checks (every minute on your server, every 5 minutes on the Netlify preview). The renewal link needs `PUBLIC_BASE_URL`; without it the text is sent without a link.
+- **SMS on the Netlify preview:** with `SMS_PROVIDER=console` texts are only printed to the function log.
+
+## Review fixes (December 2026)
+
+- **Investor view:** the read-only role no longer sees a permission error and a dead "View traffic" link on Overview; the Hotspot activity card shows only to roles that can see traffic.
+- **Netlify:** the real visitor address is passed to the API, so per-visitor rate limits stay per visitor instead of becoming one shared limit.
+- **Migrations:** each file runs in one locked transaction with its record, so servers starting together take turns and a crash cannot leave a half-recorded migration. The folder is found next to the code first, then from the working directory. Node 20.11 or newer is required.
+- **Traffic:** sessions that log in with a guest-payment voucher code are now counted for the right operator.
+- **Guest voucher SMS:** a number that keeps failing is retried 10 times, then left for a person; an activity-log entry records it.
+- **Payment prompts:** guest and subscriber-account checkouts, which text a payment prompt to a phone nobody has verified, are capped per operator per hour (200 by default) so the system cannot be used to spam strangers.
+- **Kept as you built it:** payments must match the plan price exactly (overpayments are held for review).

@@ -16,6 +16,8 @@ export interface Config {
   secretsKey: string;
   /** Public https address of this API, used to build payment callback URLs. */
   publicBaseUrl: string | null;
+  /** Written to when routers change, so a system service can reload FreeRADIUS. Optional. */
+  radiusReloadFile?: string;
   sms: SmsConfig;
   port: number;
 }
@@ -50,6 +52,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     platformAdminToken,
     secretsKey,
     publicBaseUrl,
+    radiusReloadFile: env.RADIUS_RELOAD_FILE || undefined,
     sms: {
       provider,
       username: env.AT_USERNAME,

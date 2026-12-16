@@ -5,6 +5,8 @@ import { useAuth } from '../auth';
 
 interface Router {
   nasIp: string;
+  name?: string | null;
+  site?: string | null;
   openSessions: number;
   sessions30d: number;
   trafficBytes30d: number;
@@ -136,10 +138,11 @@ export function Traffic() {
                           {r.routers.map((router) => (
                             <tr key={router.nasIp}>
                               <td>
-                                <span className="mono">{router.nasIp}</span>
+                                {router.name ? <strong>{router.name}</strong> : null}
+                                {router.name ? <div className="table-sub">{router.site ? `${router.site} · ` : ''}<span className="mono">{router.nasIp}</span></div> : <span className="mono">{router.nasIp}</span>}
                                 <div className="table-sub">
                                   <Badge tone={router.recentlySeen ? 'good' : 'neutral'}>
-                                    {router.recentlySeen ? 'Report &lt;10 min' : 'No recent report'}
+                                    {router.recentlySeen ? 'Report under 10 min' : 'No recent report'}
                                   </Badge>
                                 </div>
                               </td>

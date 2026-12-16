@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { createApi, type Api } from '../shared/api';
 import { dataLabel, displayPhone, formatDateTime, formatDuration, formatMoney, speedLabel, timeLeft } from '../shared/format';
-import { Button, Card, CopyButton, Modal, SelectField, Spinner, TextField, ToastProvider, useAsync, useToast } from '../shared/ui';
+import { Button, Card, CheckField, CopyButton, Modal, SelectField, Spinner, TextField, ToastProvider, useAsync, useToast } from '../shared/ui';
 import { customerMessage } from './messages';
 
 interface PlanInfo {
@@ -26,6 +26,7 @@ interface Me {
   phone: string;
   name: string | null;
   hotspot: { username: string; password: string };
+  reminders?: boolean;
   subscriptions: Array<{ id: string; status: string; startsAt: string; expiresAt: string; plan: string }>;
 }
 
@@ -781,6 +782,8 @@ function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string;
         </form>
       </Card>
 
+      <ReminderToggle slug={slug} api={api} initial={d.reminders ?? true} />
+
       <Button variant="ghost" style={{ width: '100%' }} onClick={onSignOut}>
         Sign out
       </Button>
@@ -938,6 +941,31 @@ function PayStatus({ slug, api, operator, payment, pollMs, onClose }: { slug: st
           </>
         ) : null}
       </div>
+    </Card>
+  );
+}
+
+function ReminderToggle({ slug, api, initial }: { slug: string; api: Api; initial: boolean }) {
+  const toast = useToast();
+  const [on, setOn] = useState(initial);
+  return (
+    <Card title="Reminders">
+      <CheckField
+        label="Text me before my plan ends"
+        hint="One SMS, a day or so before a longer plan runs out, with a link to renew."
+        checked={on}
+        onChange={async (e) => {
+          const next = e.target.checked;
+          setOn(next);
+          try {
+            await api.post(`/portal/${slug}/preferences`, { reminders: next });
+            toast(next ? 'We will remind you' : 'No more reminders');
+          } catch (err) {
+            setOn(!next);
+            toast(customerMessage(err), 'bad');
+          }
+        }}
+      />
     </Card>
   );
 }

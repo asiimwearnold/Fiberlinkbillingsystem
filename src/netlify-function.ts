@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 
 export interface NetlifyLambdaEvent {
@@ -41,6 +42,20 @@ function requestHeaders(event: NetlifyLambdaEvent): Record<string, string> {
   return headers;
 }
 
+/**
+ * The visitor's real address, which Netlify sets itself. Without it every request would look like
+ * it came from 127.0.0.1, and the per-visitor rate limits would turn into one shared limit.
+ * X-Forwarded-For is deliberately ignored because a visitor can write anything in it.
+ */
+export function clientAddress(event: NetlifyLambdaEvent): string | undefined {
+  const headers = Object.fromEntries(Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+  for (const name of ['x-nf-client-connection-ip', 'client-ip']) {
+    const value = headers[name]?.trim();
+    if (value && isIP(value)) return value;
+  }
+  return undefined;
+}
+
 export function createNetlifyHandler(app: FastifyInstance) {
   return async (event: NetlifyLambdaEvent): Promise<NetlifyLambdaResponse> => {
     const payload = event.body == null
@@ -53,6 +68,7 @@ export function createNetlifyHandler(app: FastifyInstance) {
       url: requestUrl(event),
       headers: requestHeaders(event),
       payload,
+      remoteAddress: clientAddress(event),
     });
 
     const headers: Record<string, string> = {};

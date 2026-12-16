@@ -1,22 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { errorMessage } from '../../shared/api';
 import { displayPhone, formatDateTime } from '../../shared/format';
-import {
-  Async,
-  Badge,
-  Button,
-  Card,
-  ConfirmButton,
-  CopyButton,
-  Empty,
-  Modal,
-  SelectField,
-  Spinner,
-  TextField,
-  useAsync,
-  useDebounced,
-  useToast,
-} from '../../shared/ui';
+import { Async, Badge, Button, Card, CheckField, ConfirmButton, CopyButton, Empty, Modal, SelectField, Spinner, TextField, useAsync, useDebounced, useToast } from '../../shared/ui';
 import { useAuth } from '../auth';
 
 interface CustomerRow {
@@ -33,6 +18,7 @@ interface Detail {
   phone: string;
   name: string | null;
   accountId: string | null;
+  remindersEnabled: boolean;
   createdAt: string;
   subscriptions: Array<{ id: string; status: string; startsAt: string; expiresAt: string; source: string; plan: string }>;
 }
@@ -319,10 +305,37 @@ function CustomerDetail({ id, onClose }: { id: string; onClose: () => void }) {
                 </p>
               </Card>
             ) : null}
+            {can('customers:write') ? <ReminderSwitch id={id} initial={c.remindersEnabled} /> : null}
           </>
         )}
       </Async>
     </Modal>
+  );
+}
+
+function ReminderSwitch({ id, initial }: { id: string; initial: boolean }) {
+  const { api } = useAuth();
+  const toast = useToast();
+  const [on, setOn] = useState(initial);
+  return (
+    <Card title="SMS reminders">
+      <CheckField
+        label="Text this customer before their plan ends"
+        hint="Only used when you have turned reminders on in Settings. Switch off for customers who ask not to be texted."
+        checked={on}
+        onChange={async (e) => {
+          const next = e.target.checked;
+          setOn(next);
+          try {
+            await api.put(`/v1/customers/${id}/reminders`, { enabled: next });
+            toast(next ? 'Reminders on' : 'Reminders off');
+          } catch (err) {
+            setOn(!next);
+            toast(errorMessage(err), 'bad');
+          }
+        }}
+      />
+    </Card>
   );
 }
 

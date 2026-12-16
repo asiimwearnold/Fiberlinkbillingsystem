@@ -130,11 +130,14 @@ export function Overview() {
   const { api, can } = useAuth();
   const summary = useAsync(() => api.get<Summary>('/v1/reports/summary'), []);
   const daily = useAsync(() => api.get<Daily>('/v1/reports/revenue-daily?days=30'), []);
-  const traffic = useAsync(() => api.get<Traffic>('/v1/reports/traffic'), []);
+  // Traffic details are only for roles allowed to see them; the read-only investor view is not.
+  const canSeeTraffic = can('traffic:read');
+  const traffic = useAsync(() => (canSeeTraffic ? api.get<Traffic>('/v1/reports/traffic') : Promise.resolve(null)), [canSeeTraffic]);
   useEffect(() => {
+    if (!canSeeTraffic) return;
     const timer = window.setInterval(traffic.reload, 30_000);
     return () => window.clearInterval(timer);
-  }, [traffic.reload]);
+  }, [traffic.reload, canSeeTraffic]);
 
   return (
     <>
@@ -172,6 +175,7 @@ export function Overview() {
                   </div>
                 )}
               </Card>
+              {canSeeTraffic ? (
               <Card title="Hotspot activity" actions={<Link className="text-link" to="/admin/traffic">View traffic</Link>}>
                 <Async state={traffic}>
                   {(t) => (
@@ -212,6 +216,7 @@ export function Overview() {
                   )}
                 </Async>
               </Card>
+              ) : null}
             </div>
           </>
         )}

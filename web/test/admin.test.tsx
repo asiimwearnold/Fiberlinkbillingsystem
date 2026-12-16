@@ -206,6 +206,19 @@ describe('different roles see different things', () => {
     expect(screen.getByText('Read-only view')).toBeInTheDocument();
     expect(document.body.textContent).not.toContain('Secret Person');
     expect(document.body.textContent).not.toContain('0772 500 099');
+    // No permission errors and no dead links on the investor's first page.
+    await new Promise((r) => setTimeout(r, 300));
+    expect(screen.queryAllByRole('alert')).toHaveLength(0);
+    expect(screen.queryByText('Hotspot activity')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'View traffic' })).not.toBeInTheDocument();
+  });
+
+  it('shows owners the hotspot activity card', async () => {
+    const t = await makeTenant(backend.app, 'ui-owner-activity');
+    const user = userEvent.setup();
+    await signIn(user, 'ui-owner-activity', t.email);
+    expect(await screen.findByText('Hotspot activity')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'View traffic' })).toBeInTheDocument();
   });
 
   it('lets an agent sell vouchers but not see customers', async () => {

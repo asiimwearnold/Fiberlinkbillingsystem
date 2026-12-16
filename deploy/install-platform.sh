@@ -69,6 +69,10 @@ sync_app() {
   log "Copying the application to $APP_DIR"
   id -u billing-app >/dev/null 2>&1 || useradd --system --home "$APP_DIR" --shell /usr/sbin/nologin billing-app
   mkdir -p "$APP_DIR"
+  # Where the API leaves a note when routers change, so FreeRADIUS can be restarted to read the new list.
+  install -d -o billing-app -g billing-app /var/lib/billing-platform
+  touch /var/lib/billing-platform/radius-reload
+  chown billing-app:billing-app /var/lib/billing-platform/radius-reload
   tar -C "$SRC_DIR" --exclude=node_modules --exclude=dist --exclude=.env -cf - . | tar -C "$APP_DIR" -xf -
   chown -R root:root "$APP_DIR"
   log "Installing dependencies and building"
@@ -88,6 +92,7 @@ PLATFORM_ADMIN_TOKEN=${PLATFORM_ADMIN_TOKEN}
 SECRETS_KEY=${SECRETS_KEY}
 PORT=3000
 SMS_PROVIDER=${sms}
+RADIUS_RELOAD_FILE=/var/lib/billing-platform/radius-reload
 EOS
     if [[ -n "$base_url" ]]; then echo "PUBLIC_BASE_URL=${base_url}" >> "$ENV_FILE"; fi
     if [[ "$sms" == "africastalking" ]]; then
@@ -120,7 +125,27 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 EOS
+  # FreeRADIUS only reads its router list when it starts, so a change to the list restarts it.
+  cat > /etc/systemd/system/billing-radius-restart.path <<EOS
+[Unit]
+Description=Watch for router changes
+
+[Path]
+PathChanged=/var/lib/billing-platform/radius-reload
+
+[Install]
+WantedBy=multi-user.target
+EOS
+  cat > /etc/systemd/system/billing-radius-restart.service <<EOS
+[Unit]
+Description=Restart FreeRADIUS so it reads the new router list
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl restart freeradius
+EOS
   systemctl daemon-reload
+  systemctl enable --now billing-radius-restart.path
 }
 
 psql_app() { PGPASSWORD="$DB_PASS" psql -h 127.0.0.1 -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 "$@"; }

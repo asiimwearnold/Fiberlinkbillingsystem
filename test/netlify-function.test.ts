@@ -9,6 +9,7 @@ describe('Netlify function adapter', () => {
   beforeEach(() => {
     app = Fastify();
     app.get('/v1/echo', async (request) => ({ url: request.url }));
+    app.get('/v1/whoami', async (request) => ({ ip: request.ip }));
     app.post('/portal/:slug/echo', async (request) => ({
       slug: (request.params as { slug: string }).slug,
       body: request.body,
@@ -42,5 +43,20 @@ describe('Netlify function adapter', () => {
 
     expect(response.statusCode).toBe(200);
     expect(JSON.parse(response.body)).toEqual({ slug: 'demo', body: { active: true } });
+  });
+
+  it('passes each visitor\'s real address through, so per-visitor limits stay per visitor', async () => {
+    const ask = async (headers: Record<string, string>) =>
+      JSON.parse((await handler({ httpMethod: 'GET', path: '/.netlify/functions/api/v1/whoami', headers })).body).ip;
+    expect(await ask({ 'x-nf-client-connection-ip': '41.210.1.5' })).toBe('41.210.1.5');
+    expect(await ask({ 'X-NF-Client-Connection-IP': '102.88.9.9' })).toBe('102.88.9.9');
+    expect(await ask({ 'x-nf-client-connection-ip': '2001:db8::7' })).toBe('2001:db8::7');
+  });
+
+  it('ignores addresses a visitor could have made up', async () => {
+    const ask = async (headers: Record<string, string>) =>
+      JSON.parse((await handler({ httpMethod: 'GET', path: '/.netlify/functions/api/v1/whoami', headers })).body).ip;
+    expect(await ask({ 'x-forwarded-for': '1.2.3.4' })).toBe('127.0.0.1');
+    expect(await ask({ 'x-nf-client-connection-ip': 'not-an-ip' })).toBe('127.0.0.1');
   });
 });

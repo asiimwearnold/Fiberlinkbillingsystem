@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { loadConfig } from './config.js';
 import { createPgDb } from './db.js';
 import { reconcilePendingPayments } from './domain/reconcile.js';
+import { sendExpiryReminders } from './domain/reminders.js';
 import { parseSecretsKey } from './domain/secrets.js';
 import { advanceSubscriptions } from './domain/subscriptions.js';
 import { buildApp } from './http/app.js';
@@ -52,7 +53,7 @@ export async function createAppRuntime(options: CreateAppRuntimeOptions = {}) {
     }
   }
 
-  const app = await buildApp({ db, config, sms, logger: true, webRoot });
+  const app = await buildApp({ db, config, sms, logger: true, webRoot, radiusReloadFile: config.radiusReloadFile });
   return { app, db, config, sms };
 }
 
@@ -75,6 +76,8 @@ export async function startServer(options: StartServerOptions = {}) {
             'payments reconciled',
           );
         }
+        const reminders = await sendExpiryReminders(db, sms, { publicBaseUrl: config.publicBaseUrl });
+        if (reminders.sent || reminders.failed || reminders.capped) app.log.info(reminders, 'renewal reminders');
         for (const failure of pays.guestSmsFailures) {
           app.log.error(
             {
