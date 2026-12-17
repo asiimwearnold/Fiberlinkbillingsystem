@@ -1,8 +1,8 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { App } from '../src/admin/App';
-import { OWNER_PASSWORD, client, goTo, login, makeTenant, startBackend } from './helpers';
+import { App } from '../src/admin/App.js';
+import { OWNER_PASSWORD, client, goTo, login, makeTenant, startBackend } from './helpers.js';
 
 let backend: Awaited<ReturnType<typeof startBackend>>;
 
@@ -83,7 +83,7 @@ describe('running the business from the dashboard', () => {
       ['1 month · 30 days', 30],
       ['3 months · 90 days', 90],
       ['1 year · 365 days', 365],
-    ]) {
+    ] as Array<[string, number]>) {
       await user.click(within(dialog).getByRole('button', { name: label }));
       expect(amount).toHaveValue(days);
       expect(unit).toHaveValue('days');

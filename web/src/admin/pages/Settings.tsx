@@ -190,14 +190,15 @@ function MomoForm({ onSaved }: { onSaved: () => void }) {
           {error}
         </div>
       ) : null}
+      {/* Secret fields use autocomplete="new-password": browsers otherwise offer the dashboard login here. */}
       <TextField label="MTN address" type="url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} required />
       <div className="row">
         <TextField label="Environment" value={targetEnv} onChange={(e) => setTargetEnv(e.target.value)} required />
         <TextField label="Currency" value={currency} onChange={(e) => setCurrency(e.target.value.toUpperCase())} maxLength={3} required />
       </div>
-      <TextField label="Subscription key" type="password" value={subscriptionKey} onChange={(e) => setSubscriptionKey(e.target.value)} autoComplete="off" required />
-      <TextField label="API user" value={apiUser} onChange={(e) => setApiUser(e.target.value)} autoComplete="off" required />
-      <TextField label="API key" type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="off" required />
+      <TextField label="Subscription key" name="mtn-subscription-key" type="password" value={subscriptionKey} onChange={(e) => setSubscriptionKey(e.target.value)} autoComplete="new-password" required />
+      <TextField label="API user" name="mtn-api-user" value={apiUser} onChange={(e) => setApiUser(e.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} required />
+      <TextField label="API key" name="mtn-api-key" type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="new-password" required />
       <CheckField label="Ask MTN to tell us when a customer pays" hint="Optional. Needs MTN to have approved your callback address. Without it, payments are still confirmed within a minute." checked={sendCallback} onChange={(e) => setSendCallback(e.target.checked)} />
       <div className="actions">
         <Button type="submit" loading={busy}>
