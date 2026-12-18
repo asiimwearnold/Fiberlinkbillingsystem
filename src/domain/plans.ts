@@ -57,25 +57,46 @@ export async function listPlans(q: Queryable, tenantId: string, includeInactive 
   return r.rows.map(toApi);
 }
 
-export async function updatePlan(
-  q: Queryable,
-  tenantId: string,
-  id: string,
-  patch: { name?: string; price?: number; active?: boolean; rateLimit?: string | null },
-) {
+export interface PlanPatch {
+  name?: string;
+  price?: number;
+  active?: boolean;
+  rateLimit?: string | null;
+  durationMinutes?: number;
+  dataCapMb?: number | null;
+  sharedUsers?: number;
+  maxFreePerCustomer?: number | null;
+}
+
+export async function updatePlan(q: Queryable, tenantId: string, id: string, patch: PlanPatch) {
   const cur = await q.query('select * from plans where id = $1 and tenant_id = $2', [id, tenantId]);
   if (!cur.rows[0]) throw notFound('Plan');
   const p = cur.rows[0];
+  const price = patch.price ?? p.price;
+  // The free-use limit only means something for a plan that is still free.
+  const maxFree =
+    price === 0
+      ? patch.maxFreePerCustomer === undefined
+        ? p.max_free_per_customer
+        : patch.maxFreePerCustomer
+      : null;
   try {
     const r = await q.query(
-      `update plans set name = $3, price = $4, active = $5, rate_limit = $6 where id = $1 and tenant_id = $2 returning *`,
+      `update plans
+          set name = $3, price = $4, active = $5, rate_limit = $6,
+              duration_minutes = $7, data_cap_mb = $8, shared_users = $9, max_free_per_customer = $10
+        where id = $1 and tenant_id = $2 returning *`,
       [
         id,
         tenantId,
         patch.name ?? p.name,
-        patch.price ?? p.price,
+        price,
         patch.active ?? p.active,
         patch.rateLimit === undefined ? p.rate_limit : patch.rateLimit,
+        patch.durationMinutes ?? p.duration_minutes,
+        patch.dataCapMb === undefined ? p.data_cap_mb : patch.dataCapMb,
+        patch.sharedUsers ?? p.shared_users,
+        maxFree,
       ],
     );
     return toApi(r.rows[0]);

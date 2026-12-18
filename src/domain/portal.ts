@@ -7,6 +7,7 @@ import { normalizePhone, randomDigits, safeEqual, sha256 } from './util.js';
 const OTP_TTL_MINUTES = 10;
 const OTP_MAX_PER_WINDOW = 3; // codes per phone number per 15 minutes
 const OTP_MAX_ATTEMPTS = 5;
+const OTP_MAX_PER_PHONE_PER_DAY = 10; // stops one number being used to burn the operator's daily allowance
 const OTP_MAX_PER_TENANT_PER_DAY = 1000; // protects the SMS bill from being drained with made-up numbers
 
 const hashOtp = (tenantId: string, phone: string, code: string) => sha256(`${tenantId}:${phone}:${code}`);
@@ -22,6 +23,14 @@ export async function requestOtp(db: Db, sms: SmsSender, tenant: { id: string; n
   );
   if (recent.rows[0]!.n >= OTP_MAX_PER_WINDOW) {
     throw new AppError(429, 'too_many_requests', 'Too many codes requested. Please wait a few minutes and try again.');
+  }
+
+  const phoneToday = await db.query<{ n: number }>(
+    `select count(*)::int as n from otp_codes where tenant_id = $1 and phone = $2 and created_at > now() - interval '24 hours'`,
+    [tenant.id, phone],
+  );
+  if (phoneToday.rows[0]!.n >= OTP_MAX_PER_PHONE_PER_DAY) {
+    throw new AppError(429, 'too_many_requests', 'Too many codes requested for this number today. Please try again tomorrow.');
   }
 
   const today = await db.query<{ n: number }>(

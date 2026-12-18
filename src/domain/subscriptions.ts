@@ -66,7 +66,9 @@ export async function activatePlan(
   if (!plan) throw notFound('Plan');
   if (!plan.active && !opts.allowInactivePlan) throw badRequest('plan_inactive', 'This plan is not available');
 
-  if (plan.price === 0 && plan.max_free_per_customer != null) {
+  // The free-plan limit guards free trials. A payment that was already taken keeps its entitlement
+  // even if the operator later makes the plan free or changes its terms.
+  if (opts.source !== 'payment' && plan.price === 0 && plan.max_free_per_customer != null) {
     const used = await q.query<{ n: number }>(
       `select count(*)::int as n from subscriptions where customer_id = $1 and plan_id = $2 and status <> 'cancelled'`,
       [customerId, planId],

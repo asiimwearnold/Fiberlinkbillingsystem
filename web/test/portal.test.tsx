@@ -229,3 +229,21 @@ describe('customer portal', () => {
     expect(await screen.findByRole('button', { name: /Get started/ })).toBeInTheDocument();
   });
 });
+
+describe('hotspot self-service extras', () => {
+  it('lets a visitor request a fiber installation', async () => {
+    const o = await operator('p-fiber');
+    const user = userEvent.setup();
+    open(o.slug);
+    await user.type(await screen.findByLabelText('Phone number'), '0772600045');
+    await user.type(screen.getByLabelText('Where should we install?'), 'Bakuli, near the market');
+    await user.click(screen.getByRole('button', { name: 'Request fiber installation' }));
+    expect(await screen.findByText(/Request received/)).toBeInTheDocument();
+
+    const rows = await backend.db.query<{ phone: string; location: string }>(
+      'select sr.phone, sr.location from service_requests sr join tenants t on t.id = sr.tenant_id where t.slug = $1',
+      [o.slug],
+    );
+    expect(rows.rows).toEqual([{ phone: '256772600045', location: 'Bakuli, near the market' }]);
+  });
+});

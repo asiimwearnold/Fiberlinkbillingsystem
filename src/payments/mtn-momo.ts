@@ -18,6 +18,8 @@ const clean = (s: string, max = 40) => s.replace(/[^A-Za-z0-9 ]/g, '').trim().sl
 export class MtnMomoProvider implements PaymentProvider {
   readonly name = 'mtn_momo';
 
+  private cachedToken: { value: string; expiresAt: number } | null = null;
+
   constructor(
     private cfg: MomoConfig,
     private fetchImpl: typeof fetch = fetch,
@@ -28,6 +30,7 @@ export class MtnMomoProvider implements PaymentProvider {
   }
 
   private async token(): Promise<string> {
+    if (this.cachedToken && Date.now() < this.cachedToken.expiresAt) return this.cachedToken.value;
     const basic = Buffer.from(`${this.cfg.apiUser}:${this.cfg.apiKey}`).toString('base64');
     let lastStatus = 0;
     // MTN's documentation shows this path both with and without a trailing slash.
@@ -45,7 +48,13 @@ export class MtnMomoProvider implements PaymentProvider {
       lastStatus = res.status;
       if (res.ok) {
         const json: any = await res.json().catch(() => null);
-        if (json?.access_token) return json.access_token as string;
+        if (json?.access_token) {
+          // Tokens are valid for about an hour; renew a minute early so calls never use a stale one.
+          const ttlSeconds = Number(json.expires_in);
+          const ttlMs = Number.isFinite(ttlSeconds) && ttlSeconds > 0 ? ttlSeconds * 1000 : 5 * 60_000;
+          this.cachedToken = { value: json.access_token as string, expiresAt: Date.now() + Math.max(ttlMs - 60_000, 30_000) };
+          return this.cachedToken.value;
+        }
       }
     }
     throw new ProviderError(`MTN MoMo token request failed (HTTP ${lastStatus})`);

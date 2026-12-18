@@ -156,7 +156,7 @@ test/              Automated tests
 | Role | Can do |
 |---|---|
 | owner | Everything, including team, API keys and payment settings |
-| manager | Everything except team, API keys and payment settings (managers can manage routers and see traffic) |
+| manager | Everything except team, API keys and payment settings (managers can manage routers, see traffic and resolve payments held for review) |
 | support | Customers, giving plans, reading plans and vouchers |
 | agent | Selling vouchers (sees only their own) |
 | viewer | Totals report only, no customer details (the investor view) |
@@ -181,3 +181,52 @@ Customers on longer paid plans get one SMS shortly before the plan ends, with a 
 - **Guest voucher SMS:** a number that keeps failing is retried 10 times, then left for a person; an activity-log entry records it.
 - **Payment prompts:** guest and subscriber-account checkouts, which text a payment prompt to a phone nobody has verified, are capped per operator per hour (200 by default) so the system cannot be used to spam strangers.
 - **Kept as you built it:** payments must match the plan price exactly (overpayments are held for review).
+
+## Batch 4 (December 2026): hotspot QR poster and self-service page
+
+- **Hotspot QR page (dashboard → Hotspot QR):** shows the customer page link `/p/<slug>`, a QR code, **Download QR (SVG)** and a printable poster with the operator name and three steps. Set the **public address phones can reach** (your https domain, or your LAN IP when testing locally); a warning appears if you leave `localhost`. The same link works on all of the operator's hotspots.
+- **Self-service customer page (`/p/<slug>`, also the QR destination):**
+  - **Get online** choice cards: **Create an account or sign in** (SMS code) or **Buy a day voucher** (Mobile Money, no account).
+  - Plans are grouped as **Day-to-day plans — no account needed**, **Free trial** (sign in to start), **Monthly & longer plans** (subscriber ID), plus the **Redeem a WiFi voucher** box.
+  - **Need fiber installed?** form (name, phone, location, notes) sends an installation request to the operator.
+- **Install requests (dashboard → Install requests):** lists fiber requests with phone, location, notes and status; staff with `customers:write` mark them **Contacted**, **Closed** or **Reopen**. Visible to owners, managers and support. Public requests are capped at 3 per phone per day and 200 per operator per day, with the normal portal rate limit.
+- **New API:** `GET /v1/portal-link` and `GET /v1/portal-link/qr?base=…` (QR as SVG; requires `plans:read`), `POST /portal/:slug/service-requests` (public), `GET /v1/service-requests` (`customers:read`) and `PATCH /v1/service-requests/:id` (`customers:write`). Migration `008_service_requests.sql` adds the `service_requests` table.
+- **Tip:** to make phones land on this page automatically when they join a hotspot, point the router's hotspot login page / walled garden redirect to `https://YOUR-DOMAIN/p/<slug>`. The printed QR poster is for reception/tables and for guests who want the page before connecting.
+
+## Batch 3.0 (December 2026): UI polish and server setup
+
+### Dashboard and portal polish
+- **Dialogs are keyboard accessible:** focus stays inside an open dialog, Tab and Shift+Tab wrap, Escape closes it, focus returns to the button that opened it, and the page behind does not scroll. Form fields now point screen readers at both their hint and their error; links, tabs and clickable rows have a visible focus ring; animations respect `prefers-reduced-motion`.
+- **Change your own password** from the top bar (any role). The form checks the current password and asks for the new one twice.
+- **Plans can be edited fully:** length, data limit, devices at the same time, free-plan limit, name, price and speed. Changing the length affects new purchases only; existing customers keep the time they paid for.
+- **Customers:** search box mentions subscriber IDs; rows can be opened with Enter or Space as well as a click.
+- **Team:** changing a role now needs **Save role**, so a stray click cannot change permissions. Deactivate and reactivate stay one confirmation away.
+- **Overview:** warns when payments are waiting for checking, with a link to the Payments page.
+- **Activity log:** plain-English action names (for example “Payment approved”, “Voucher cancelled”) with the technical name underneath, and staff names instead of IDs.
+- **Portal:** a network error now shows **Try again** (only a genuinely missing operator says “page was not found”); a pending guest payment survives a page refresh in the same tab; checkout errors use clearer wording.
+
+### Server setup (firewall, WireGuard, backups — no FreeRADIUS required)
+- **`deploy/setup-wireguard.sh`** creates a private `10.77.0.1/24` tunnel for routers. `sudo deploy/setup-wireguard.sh install` sets it up; `sudo deploy/setup-wireguard.sh add-peer bakuli-hub 10.77.0.2` creates the keys, saves the router config in `/etc/wireguard/peers/`, and prints ready-to-paste MikroTik commands plus a standard WireGuard config. `sudo deploy/install-platform.sh wireguard status` shows peers.
+- **Firewall:** the installer enables UFW (default deny inbound) allowing SSH, ports 80/443 (or 3000 when no `DOMAIN` is set), WireGuard UDP 51820, and RADIUS UDP 1812/1813 **only on the `wg0` interface**. RADIUS is therefore unreachable from the internet; routers reach it through the tunnel. If your SSH is on a custom port, allow it before running install.
+- **Backups:** the installer creates `/usr/local/sbin/billing-backup` and a daily `billing-backup.timer`; dumps go to `/var/backups/billing-platform` (root-only, verified with `pg_restore --list`, 14 days kept). Run one now with `sudo deploy/install-platform.sh backup`; `status` shows the timer and latest dump. Restore with `runuser -u postgres -- pg_restore --clean --if-exists -d billing <file>`. Backups contain the database only; keep an offline copy of `SECRETS_KEY` and test a restore on a spare database.
+
+## Batch 2 (December 2026): payments, vouchers, operations
+
+- **Payments held for review can be resolved in the dashboard.** Owners and managers (new `payments:resolve` permission) see the amount and order the provider reported, then **Approve** (grant the plan or guest voucher and send its SMS) or **Reject** (mark failed). Both actions are written to the activity log. Support, agents, viewers and API keys cannot resolve payments.
+- **A paid plan is honoured even if the plan changed while payment was pending.** Deactivating a plan, making it free, or changing its terms no longer blocks settlement; the payment row keeps the amount and currency that were charged.
+- **Vouchers:** the list now shows guest-payment vouchers (with a **Guest payment** source label) as well as batch vouchers; unused batch vouchers can be cancelled from the dashboard (agents only their own batches); payment-issued vouchers cannot be cancelled there. Batch creation inserts in one database round trip.
+- **Cleanup:** the maintenance job (every minute locally, every 5 minutes on Netlify) deletes verification codes older than 24 hours and activity-log entries older than 365 days.
+- **Platform controls:** `GET /v1/platform/tenants` lists operators; `POST /v1/platform/tenants/:id/suspend` blocks their staff/portal logins and removes their customers' FreeRADIUS credentials; `/resume` restores credentials for active subscriptions. Requires `x-platform-token`.
+- **Team controls:** any team member can change their own password (`POST /v1/auth/password`); the owner can change a member's role, deactivate and reactivate them from the Team page.
+- **MTN token reuse:** one OAuth token is cached per configured provider instead of requesting a token for every status check and payment prompt.
+- **Portal:** if payment options fail to load, the plans page now offers **Try again** instead of leaving purchase buttons disabled.
+- **Still not built:** Airtel Money needs the official API documentation and sandbox credentials; the FreeRADIUS-only items (Session-Timeout/CoA active-session cutoff, FreeRADIUS username sanitising before SQL, and live installer/WireGuard/backup checks) need a real FreeRADIUS/MikroTik setup to test.
+
+## Hardening (December 2026, batch 1)
+
+- **Visitors behind Caddy:** the API now trusts `X-Forwarded-For` only when the connection comes from loopback (the installed Caddy), so login, OTP and portal rate limits stay per visitor instead of one shared bucket. `TRUST_PROXY` overrides this for other proxy setups. With `DOMAIN` set, the installer binds the API to `127.0.0.1` so port 3000 is not reachable around HTTPS.
+- **Health check and OTP limits:** `/healthz` is rate limited, and one phone number can request at most 10 verification codes per day (in addition to 3 per 15 minutes and the operator's daily cap).
+- **Reports:** revenue totals use `bigint` (no overflow above 2.1 billion UGX), daily revenue uses the `Africa/Kampala` timezone explicitly, and both report endpoints return the operator's plan currency instead of a hard-coded `UGX`.
+- **Customer creation:** two simultaneous first-time requests for the same phone now share one customer instead of failing.
+- **Payment status polling:** overlapping polls for the same pending payment share one provider check, so a burst of polls cannot multiply mobile money status calls.
+- **Installer:** checks for Node.js 20.11 or newer, writes the Caddy site to `/etc/caddy/billing.caddy` with an `import` instead of overwriting `Caddyfile`, and API key `last_used_at` is written at most once a minute. Local `fiberlink.bundle`/`project_snapshot.txt` files are ignored by git.

@@ -1,6 +1,7 @@
-import { useEffect, type ReactElement } from 'react';
+import { useEffect, useState, type FormEvent, type ReactElement } from 'react';
+import { errorMessage } from '../shared/api';
 import { Link, navigate, useRoute } from '../shared/router';
-import { Button, Card, ToastProvider } from '../shared/ui';
+import { Button, Card, Modal, TextField, ToastProvider, useToast } from '../shared/ui';
 import { AuthProvider, useAuth } from './auth';
 import { Login } from './Login';
 import { ApiKeys } from './pages/ApiKeys';
@@ -9,7 +10,9 @@ import { Customers } from './pages/Customers';
 import { Overview } from './pages/Overview';
 import { Payments } from './pages/Payments';
 import { Plans } from './pages/Plans';
+import { Poster } from './pages/Poster';
 import { Routers } from './pages/Routers';
+import { ServiceRequests } from './pages/ServiceRequests';
 import { Settings } from './pages/Settings';
 import { Team } from './pages/Team';
 import { Traffic } from './pages/Traffic';
@@ -20,8 +23,10 @@ const BASE = '/admin';
 const NAV: Array<{ path: string; label: string; permission: string; page: () => ReactElement }> = [
   { path: '/', label: 'Overview', permission: 'reports:read', page: Overview },
   { path: '/customers', label: 'Customers', permission: 'customers:read', page: Customers },
+  { path: '/requests', label: 'Install requests', permission: 'customers:read', page: ServiceRequests },
   { path: '/traffic', label: 'Traffic', permission: 'traffic:read', page: Traffic },
   { path: '/routers', label: 'Routers', permission: 'routers:manage', page: Routers },
+  { path: '/poster', label: 'Hotspot QR', permission: 'plans:read', page: Poster },
   { path: '/plans', label: 'Plans', permission: 'plans:read', page: Plans },
   { path: '/vouchers', label: 'Vouchers', permission: 'vouchers:read', page: Vouchers },
   { path: '/payments', label: 'Payments', permission: 'customers:read', page: Payments },
@@ -33,6 +38,7 @@ const NAV: Array<{ path: string; label: string; permission: string; page: () => 
 
 function Shell() {
   const { me, can, signOut } = useAuth();
+  const [changingPassword, setChangingPassword] = useState(false);
   const route = useRoute(BASE);
   const allowed = NAV.filter((n) => can(n.permission));
   const current = allowed.find((n) => n.path === route);
@@ -57,7 +63,7 @@ function Shell() {
           </span>
           <span className="brand-copy">
             <strong title={me.tenant.name}>{me.tenant.name}</strong>
-            <small>HOTSPOT BILLING</small>
+            <small>FIBERLINK</small>
           </span>
         </div>
         <div className="nav-caption">WORKSPACE</div>
@@ -89,6 +95,9 @@ function Shell() {
           </div>
           <div className="topbar-actions">
             <span className="tenant-chip" title={me.tenant.name}>{me.tenant.name}</span>
+            <Button variant="ghost" className="topbar-signout" onClick={() => setChangingPassword(true)}>
+              Change password
+            </Button>
             <Button variant="ghost" className="topbar-signout" onClick={signOut}>
               Sign out
             </Button>
@@ -104,7 +113,86 @@ function Shell() {
           )}
         </div>
       </main>
+      {changingPassword ? <ChangePassword onClose={() => setChangingPassword(false)} /> : null}
     </div>
+  );
+}
+
+function ChangePassword({ onClose }: { onClose: () => void }) {
+  const { api } = useAuth();
+  const toast = useToast();
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [repeat, setRepeat] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (next.length < 10) {
+      setError('The new password must be at least 10 characters.');
+      return;
+    }
+    if (next !== repeat) {
+      setError('The new passwords do not match.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await api.post('/v1/auth/password', { currentPassword: current, newPassword: next });
+      toast('Password changed');
+      onClose();
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal title="Change your password" onClose={onClose}>
+      <form onSubmit={submit}>
+        {error ? (
+          <div className="note note-bad" role="alert">
+            {error}
+          </div>
+        ) : null}
+        <TextField
+          label="Current password"
+          type="password"
+          autoComplete="current-password"
+          value={current}
+          onChange={(e) => setCurrent(e.target.value)}
+          required
+        />
+        <TextField
+          label="New password"
+          hint="At least 10 characters."
+          type="password"
+          autoComplete="new-password"
+          minLength={10}
+          value={next}
+          onChange={(e) => setNext(e.target.value)}
+          required
+        />
+        <TextField
+          label="Repeat new password"
+          type="password"
+          autoComplete="new-password"
+          value={repeat}
+          onChange={(e) => setRepeat(e.target.value)}
+          required
+        />
+        <div className="actions">
+          <Button type="submit" loading={busy}>
+            Change password
+          </Button>
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 

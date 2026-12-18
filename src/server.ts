@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig } from './config.js';
 import { createPgDb } from './db.js';
+import { cleanupExpiredData } from './domain/cleanup.js';
 import { reconcilePendingPayments } from './domain/reconcile.js';
 import { sendExpiryReminders } from './domain/reminders.js';
 import { parseSecretsKey } from './domain/secrets.js';
@@ -53,7 +54,15 @@ export async function createAppRuntime(options: CreateAppRuntimeOptions = {}) {
     }
   }
 
-  const app = await buildApp({ db, config, sms, logger: true, webRoot, radiusReloadFile: config.radiusReloadFile });
+  const app = await buildApp({
+    db,
+    config,
+    sms,
+    logger: true,
+    webRoot,
+    trustProxy: config.trustProxy,
+    radiusReloadFile: config.radiusReloadFile,
+  });
   return { app, db, config, sms };
 }
 
@@ -78,6 +87,8 @@ export async function startServer(options: StartServerOptions = {}) {
         }
         const reminders = await sendExpiryReminders(db, sms, { publicBaseUrl: config.publicBaseUrl });
         if (reminders.sent || reminders.failed || reminders.capped) app.log.info(reminders, 'renewal reminders');
+        const cleaned = await cleanupExpiredData(db);
+        if (cleaned.otpDeleted || cleaned.auditDeleted) app.log.info(cleaned, 'expired records cleaned');
         for (const failure of pays.guestSmsFailures) {
           app.log.error(
             {

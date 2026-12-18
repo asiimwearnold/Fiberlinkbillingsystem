@@ -55,11 +55,19 @@ EOS
   fi
 }
 
+node_supported() {
+  if ! command -v node >/dev/null 2>&1; then return 1; fi
+  local v major minor
+  v="$(node -p 'process.versions.node')"
+  major="${v%%.*}"
+  minor="${v#*.}"
+  minor="${minor%%.*}"
+  (( major > 20 || (major == 20 && minor >= 11) ))
+}
+
 install_node() {
-  local major=0
-  if command -v node >/dev/null 2>&1; then major="$(node -p 'process.versions.node.split(".")[0]')"; fi
-  if (( major < 20 )); then
-    log "Installing Node.js 22 (Ubuntu's own package is too old)"
+  if ! node_supported; then
+    log "Installing Node.js 22 (the project needs Node.js 20.11 or newer)"
     curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
     apt-get install -y nodejs
   fi
@@ -82,8 +90,8 @@ sync_app() {
 }
 
 write_env() {
-  local base_url="" sms="${SMS_PROVIDER:-console}"
-  if [[ -n "${DOMAIN:-}" ]]; then base_url="https://${DOMAIN}"; fi
+  local base_url="" host_bind="0.0.0.0" sms="${SMS_PROVIDER:-console}"
+  if [[ -n "${DOMAIN:-}" ]]; then base_url="https://${DOMAIN}"; host_bind="127.0.0.1"; fi
   ( umask 077
     cat > "$ENV_FILE" <<EOS
 DATABASE_URL=postgres://${DB_USER}:${DB_PASS}@127.0.0.1:5432/${DB_NAME}
@@ -91,6 +99,7 @@ JWT_SECRET=${JWT_SECRET}
 PLATFORM_ADMIN_TOKEN=${PLATFORM_ADMIN_TOKEN}
 SECRETS_KEY=${SECRETS_KEY}
 PORT=3000
+HOST=${host_bind}
 SMS_PROVIDER=${sms}
 RADIUS_RELOAD_FILE=/var/lib/billing-platform/radius-reload
 EOS
@@ -208,13 +217,93 @@ setup_https() {
   fi
   log "Setting up HTTPS for ${DOMAIN} with Caddy"
   apt-get install -y caddy || die "Could not install Caddy from Ubuntu. Install it from https://caddyserver.com/docs/install and rerun."
-  cat > /etc/caddy/Caddyfile <<EOS
+  # Keep the site in its own file so other sites already on this server are not overwritten.
+  install -d /etc/caddy
+  cat > /etc/caddy/billing.caddy <<EOS
 ${DOMAIN} {
 	reverse_proxy 127.0.0.1:3000
 }
 EOS
+  chmod 644 /etc/caddy/billing.caddy
+  if [[ -f /etc/caddy/Caddyfile ]] && grep -qF "${DOMAIN} {" /etc/caddy/Caddyfile; then
+    warn "Existing /etc/caddy/Caddyfile already serves ${DOMAIN}; leaving it unchanged."
+  elif [[ ! -f /etc/caddy/Caddyfile ]]; then
+    printf 'import /etc/caddy/*.caddy\n' > /etc/caddy/Caddyfile
+  elif ! grep -qE '^[[:space:]]*import[[:space:]]+/etc/caddy/\*\.caddy' /etc/caddy/Caddyfile; then
+    printf '\nimport /etc/caddy/*.caddy\n' >> /etc/caddy/Caddyfile
+  fi
   systemctl enable caddy
   systemctl restart caddy
+}
+
+setup_wireguard() {
+  log "Setting up the private WireGuard tunnel for routers (10.77.0.1/24)"
+  bash "$SRC_DIR/deploy/setup-wireguard.sh" install
+}
+
+setup_firewall() {
+  log "Setting up the firewall"
+  apt-get install -y ufw >/dev/null
+  ufw default deny incoming >/dev/null
+  ufw default allow outgoing >/dev/null
+  ufw allow OpenSSH >/dev/null 2>&1 || ufw allow 22/tcp >/dev/null
+  ufw allow 80/tcp >/dev/null
+  ufw allow 443/tcp >/dev/null
+  if [[ -z "${DOMAIN:-}" ]]; then ufw allow 3000/tcp >/dev/null; fi
+  ufw allow "${WG_PORT:-51820}/udp" >/dev/null
+  # RADIUS is allowed only on the private tunnel interface; the default-deny inbound policy
+  # keeps ports 1812/1813 closed to the internet.
+  ufw allow in on "${WG_IF:-wg0}" to any port 1812 proto udp >/dev/null
+  ufw allow in on "${WG_IF:-wg0}" to any port 1813 proto udp >/dev/null
+  ufw --force enable >/dev/null
+  log "Firewall enabled: RADIUS (UDP 1812/1813) is allowed only through WireGuard (${WG_IF:-wg0})."
+}
+
+setup_backups() {
+  log "Setting up daily database backups"
+  cat > /usr/local/sbin/billing-backup <<'EOS'
+#!/usr/bin/env bash
+set -euo pipefail
+DB_NAME="${DB_NAME:-billing}"
+BACKUP_DIR="${BACKUP_DIR:-/var/backups/billing-platform}"
+KEEP_DAYS="${KEEP_DAYS:-14}"
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+out="$BACKUP_DIR/${DB_NAME}-${stamp}.dump"
+runuser -u postgres -- pg_dump --format=custom --no-owner --dbname="$DB_NAME" > "$out"
+chmod 600 "$out"
+# Verify the dump is readable before keeping it.
+pg_restore --list "$out" >/dev/null
+find "$BACKUP_DIR" -maxdepth 1 -name "${DB_NAME}-*.dump" -mtime "+${KEEP_DAYS}" -delete
+echo "Backup written: $out"
+EOS
+  chmod 755 /usr/local/sbin/billing-backup
+  cat > /etc/systemd/system/billing-backup.service <<'EOS'
+[Unit]
+Description=Back up the billing PostgreSQL database
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/billing-backup
+Nice=10
+IOSchedulingClass=idle
+EOS
+  cat > /etc/systemd/system/billing-backup.timer <<'EOS'
+[Unit]
+Description=Daily billing database backup
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOS
+  systemctl daemon-reload
+  systemctl enable --now billing-backup.timer >/dev/null
+  /usr/local/sbin/billing-backup
 }
 
 cmd_install() {
@@ -235,6 +324,9 @@ cmd_install() {
   sleep 3
   systemctl is-active --quiet billing-platform || die "The API did not start. See: journalctl -u billing-platform -n 50"
   setup_https
+  setup_wireguard
+  setup_firewall
+  setup_backups
 
   local url="http://127.0.0.1:3000"
   if [[ -n "${DOMAIN:-}" ]]; then url="https://${DOMAIN}"; fi
@@ -250,11 +342,14 @@ INSTALLED.
      -H "x-platform-token: ${PLATFORM_ADMIN_TOKEN}" -H "content-type: application/json" \\
      -d '{"slug":"bakuli","name":"Bakuli WiFi","ownerEmail":"you@example.com","ownerName":"Your Name","ownerPassword":"a-long-password"}'
 
-2. Register your router (use its WireGuard tunnel address):
+2. Add a router to the private WireGuard tunnel (prints MikroTik commands):
+   sudo /opt/billing-platform/deploy/setup-wireguard.sh add-peer bakuli-hub 10.77.0.2
+   Then register its RADIUS address on the Routers page, or with:
    sudo $0 add-router bakuli-hub 10.77.0.2 YOUR-SHARED-SECRET
 
-3. Lock the firewall down with setup-wireguard.sh from the first bundle, so RADIUS
-   (UDP 1812/1813) is reachable only through the tunnel.
+3. Firewall: RADIUS (UDP 1812/1813) is closed to the internet and reachable only through
+   the tunnel. Daily database backups go to /var/backups/billing-platform (14 days kept);
+   run one now with: sudo $0 backup
 
 Secrets live in ${STATE_FILE}. Back up SECRETS_KEY somewhere safe and offline:
 without it, stored payment credentials cannot be decrypted.
@@ -270,6 +365,7 @@ cmd_update() {
   systemctl restart billing-platform
   sleep 3
   systemctl is-active --quiet billing-platform || die "The API did not start. See: journalctl -u billing-platform -n 50"
+  setup_backups
   log "Updated and restarted."
 }
 
@@ -288,23 +384,35 @@ SQL
   log "Router ${name} (${ip}) registered. On the MikroTik, use the same shared secret."
 }
 
+cmd_backup() {
+  need_root backup
+  [[ -x /usr/local/sbin/billing-backup ]] || die "Backups are not set up yet. Run install or update first."
+  /usr/local/sbin/billing-backup
+}
+
 cmd_status() {
   need_root status
   echo "Services:"
-  for s in postgresql freeradius billing-platform caddy; do
+  for s in postgresql freeradius billing-platform caddy wg-quick@wg0; do
     printf '  %-18s %s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || true)"
   done
+  printf '  %-18s %s\n' "billing-backup.timer" "$(systemctl is-active billing-backup.timer 2>/dev/null || true)"
   echo "API health:"
   curl -fsS http://127.0.0.1:3000/healthz || echo "  not responding"
   echo
   echo "RADIUS ports listening:"
   ss -lun 2>/dev/null | grep -E ':(1812|1813)\b' || echo "  none found"
+  echo
+  echo "Latest backup:"
+  ls -lh /var/backups/billing-platform/billing-*.dump 2>/dev/null | tail -n 1 || echo "  none yet"
 }
 
 case "${1:-}" in
   install)    cmd_install ;;
   update)     cmd_update ;;
   add-router) shift; cmd_add_router "$@" ;;
+  wireguard)  shift; bash "$SRC_DIR/deploy/setup-wireguard.sh" "$@" ;;
+  backup)     cmd_backup ;;
   status)     cmd_status ;;
-  *) echo "Usage: sudo $0 {install | update | add-router NAME TUNNEL_IP SECRET | status}"; exit 1 ;;
+  *) echo "Usage: sudo $0 {install | update | add-router NAME TUNNEL_IP SECRET | wireguard ... | backup | status}"; exit 1 ;;
 esac

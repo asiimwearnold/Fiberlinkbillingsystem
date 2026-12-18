@@ -23,6 +23,11 @@ const rateToSpeed = (rate: string | null) => {
   const m = rate ? /^(\d+)M\/\1M$/.exec(rate) : null;
   return m ? m[1]! : '';
 };
+function splitDuration(minutes: number): { amount: string; unit: 'minutes' | 'hours' | 'days' } {
+  if (minutes % 1440 === 0) return { amount: String(minutes / 1440), unit: 'days' };
+  if (minutes % 60 === 0) return { amount: String(minutes / 60), unit: 'hours' };
+  return { amount: String(minutes), unit: 'minutes' };
+}
 
 export function Plans() {
   const { api, can } = useAuth();
@@ -118,12 +123,13 @@ function PlanForm({ plan, onClose }: { plan: PlanRow | null; onClose: (saved: bo
   const toast = useToast();
   const [name, setName] = useState(plan?.name ?? '');
   const [price, setPrice] = useState(String(plan?.price ?? ''));
-  const [amount, setAmount] = useState('1');
-  const [unit, setUnit] = useState<'minutes' | 'hours' | 'days'>('days');
+  const initialDuration = plan ? splitDuration(plan.durationMinutes) : { amount: '1', unit: 'days' as const };
+  const [amount, setAmount] = useState(initialDuration.amount);
+  const [unit, setUnit] = useState<'minutes' | 'hours' | 'days'>(initialDuration.unit);
   const [speed, setSpeed] = useState(rateToSpeed(plan?.rateLimit ?? null));
-  const [dataCap, setDataCap] = useState('');
-  const [devices, setDevices] = useState('1');
-  const [freeLimit, setFreeLimit] = useState('1');
+  const [dataCap, setDataCap] = useState(plan?.dataCapMb != null ? String(plan.dataCapMb) : '');
+  const [devices, setDevices] = useState(String(plan?.sharedUsers ?? 1));
+  const [freeLimit, setFreeLimit] = useState(plan?.maxFreePerCustomer != null ? String(plan.maxFreePerCustomer) : '1');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const isNew = plan === null;
@@ -134,20 +140,21 @@ function PlanForm({ plan, onClose }: { plan: PlanRow | null; onClose: (saved: bo
     setBusy(true);
     setError(null);
     try {
+      const mult = unit === 'minutes' ? 1 : unit === 'hours' ? 60 : 1440;
+      const payload = {
+        name: name.trim(),
+        price: Number(price),
+        durationMinutes: Math.round(Number(amount) * mult),
+        rateLimit: speedToRate(speed),
+        dataCapMb: dataCap.trim() ? Number(dataCap) : null,
+        sharedUsers: Number(devices) || 1,
+        ...(isFree ? { maxFreePerCustomer: freeLimit.trim() ? Number(freeLimit) : null } : {}),
+      };
       if (isNew) {
-        const mult = unit === 'minutes' ? 1 : unit === 'hours' ? 60 : 1440;
-        await api.post('/v1/plans', {
-          name: name.trim(),
-          price: Number(price),
-          durationMinutes: Math.round(Number(amount) * mult),
-          rateLimit: speedToRate(speed),
-          dataCapMb: dataCap.trim() ? Number(dataCap) : null,
-          sharedUsers: Number(devices) || 1,
-          ...(isFree && freeLimit.trim() ? { maxFreePerCustomer: Number(freeLimit) } : {}),
-        });
+        await api.post('/v1/plans', payload);
         toast('Plan created');
       } else {
-        await api.patch(`/v1/plans/${plan.id}`, { name: name.trim(), price: Number(price), rateLimit: speedToRate(speed) });
+        await api.patch(`/v1/plans/${plan.id}`, payload);
         toast('Plan saved');
       }
       onClose(true);
@@ -167,54 +174,54 @@ function PlanForm({ plan, onClose }: { plan: PlanRow | null; onClose: (saved: bo
         ) : null}
         <TextField label="Plan name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Daily 2 Mbps" required />
         <TextField label="Price (UGX)" hint="Enter 0 for a free plan" type="number" min={0} step={1} value={price} onChange={(e) => setPrice(e.target.value)} required />
-        {isNew ? (
-          <>
-            <div className="row">
-              <TextField label="Lasts" type="number" min={1} value={amount} onChange={(e) => setAmount(e.target.value)} required />
-              <SelectField label="Unit" value={unit} onChange={(e) => setUnit(e.target.value as typeof unit)}>
-                <option value="minutes">minutes</option>
-                <option value="hours">hours</option>
-                <option value="days">days</option>
-              </SelectField>
-            </div>
-            <div className="actions" aria-label="Common plan durations">
-              <span className="field-hint">Quick terms:</span>
-              {[
-                { label: '1 month · 30 days', days: 30 },
-                { label: '3 months · 90 days', days: 90 },
-                { label: '1 year · 365 days', days: 365 },
-              ].map(({ label, days }) => (
-                <Button
-                  key={days}
-                  type="button"
-                  variant="secondary"
-                  className="btn-small"
-                  aria-pressed={unit === 'days' && amount === String(days)}
-                  onClick={() => {
-                    setUnit('days');
-                    setAmount(String(days));
-                  }}
-                >
-                  {label}
-                </Button>
-              ))}
-            </div>
-            <p className="field-hint">Paid plans of 30 days or longer require a subscriber account ID at checkout.</p>
-          </>
-        ) : (
-          <p className="field-hint" style={{ marginBottom: 14 }}>
-            The length of a plan cannot be changed after it is created. Create a new plan instead.
-          </p>
-        )}
+        <div className="row">
+          <TextField label="Lasts" type="number" min={1} value={amount} onChange={(e) => setAmount(e.target.value)} required />
+          <SelectField label="Unit" value={unit} onChange={(e) => setUnit(e.target.value as typeof unit)}>
+            <option value="minutes">minutes</option>
+            <option value="hours">hours</option>
+            <option value="days">days</option>
+          </SelectField>
+        </div>
+        <div className="actions" aria-label="Common plan durations">
+          <span className="field-hint">Quick terms:</span>
+          {[
+            { label: '1 month · 30 days', days: 30 },
+            { label: '3 months · 90 days', days: 90 },
+            { label: '1 year · 365 days', days: 365 },
+          ].map(({ label, days }) => (
+            <Button
+              key={days}
+              type="button"
+              variant="secondary"
+              className="btn-small"
+              aria-pressed={unit === 'days' && amount === String(days)}
+              onClick={() => {
+                setUnit('days');
+                setAmount(String(days));
+              }}
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
+        <p className="field-hint" style={{ marginBottom: 14 }}>
+          {isNew
+            ? 'Paid plans of 30 days or longer require a subscriber account ID at checkout.'
+            : 'Changing the length affects new purchases only. Customers already on this plan keep the time they paid for.'}
+        </p>
         <TextField label="Speed (Mbps)" hint="Leave empty for full speed" type="number" min={1} value={speed} onChange={(e) => setSpeed(e.target.value)} />
-        {isNew ? (
-          <>
-            <TextField label="Data limit (MB)" hint="Leave empty for unlimited. The most that can be enforced is 4000 MB." type="number" min={1} max={4000} value={dataCap} onChange={(e) => setDataCap(e.target.value)} />
-            <TextField label="Devices at the same time" type="number" min={1} max={10} value={devices} onChange={(e) => setDevices(e.target.value)} />
-            {isFree ? (
-              <TextField label="Times each customer can use this free plan" hint="Leave empty for no limit" type="number" min={1} value={freeLimit} onChange={(e) => setFreeLimit(e.target.value)} />
-            ) : null}
-          </>
+        <TextField label="Data limit (MB)" hint="Leave empty for unlimited. The most that can be enforced is 4000 MB." type="number" min={1} max={4000} value={dataCap} onChange={(e) => setDataCap(e.target.value)} />
+        <TextField
+          label="Devices at the same time"
+          hint="Changing these limits applies when a customer next logs in."
+          type="number"
+          min={1}
+          max={10}
+          value={devices}
+          onChange={(e) => setDevices(e.target.value)}
+        />
+        {isFree ? (
+          <TextField label="Times each customer can use this free plan" hint="Leave empty for no limit" type="number" min={1} value={freeLimit} onChange={(e) => setFreeLimit(e.target.value)} />
         ) : null}
         <div className="actions">
           <Button type="submit" loading={busy}>

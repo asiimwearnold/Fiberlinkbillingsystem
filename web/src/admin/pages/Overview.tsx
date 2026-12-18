@@ -10,6 +10,7 @@ interface Summary {
   newCustomers30d: number;
   revenue30d: number;
   currency: string;
+  paymentsNeedingReview: number;
   activeByPlan: Array<{ plan: string; active: number }>;
 }
 interface Daily {
@@ -154,11 +155,22 @@ export function Overview() {
           <>
             <SetupChecklist summary={s} trafficState={traffic.data?.state} can={can} />
             <div className="stats">
-              <Stat label="Money received" value={formatMoney(s.revenue30d, s.currency)} hint="Mobile money · last 30 days" />
+              <Stat label="Money received" value={formatMoney(s.revenue30d, s.currency)} hint="Mobile money · last 30 days" accent />
               <Stat label="Active subscriptions" value={s.activeSubscriptions} hint="Plans running now" />
               <Stat label="Total subscribers" value={s.customers} />
               <Stat label="New subscribers" value={s.newCustomers30d} hint="Last 30 days" />
             </div>
+            {s.paymentsNeedingReview > 0 && can('customers:read') ? (
+              <div className="note note-warn" role="status">
+                <span>
+                  <strong>{s.paymentsNeedingReview}</strong> payment{s.paymentsNeedingReview === 1 ? '' : 's'} need checking before
+                  access can be granted.
+                </span>
+                <Link className="text-link" to="/admin/payments">
+                  Review payments
+                </Link>
+              </div>
+            ) : null}
             <div className="overview-columns">
               <Card title="Plans running now">
                 {s.activeByPlan.length === 0 ? (
@@ -221,7 +233,7 @@ export function Overview() {
           </>
         )}
       </Async>
-      <Card title="Revenue trend" actions={<span className="muted">Daily | UGX</span>}>
+      <Card title="Revenue trend" actions={<span className="muted">Daily | {daily.data?.currency ?? 'UGX'}</span>}>
         <Async state={daily}>
           {(d) => <RevenueChart data={d} />}
         </Async>

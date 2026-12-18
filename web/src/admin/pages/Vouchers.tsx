@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { errorMessage } from '../../shared/api';
 import { formatDateTime } from '../../shared/format';
-import { Async, Badge, Button, Card, CopyButton, Empty, Modal, SelectField, TextField, useAsync } from '../../shared/ui';
+import { Async, Badge, Button, Card, ConfirmButton, CopyButton, Empty, Modal, SelectField, TextField, useAsync, useToast } from '../../shared/ui';
 import { useAuth } from '../auth';
 import type { PlanRow } from './Plans';
 
@@ -11,14 +11,26 @@ interface VoucherRow {
   plan: string;
   createdAt: string;
   redeemedAt: string | null;
+  source: 'batch' | 'guest_payment';
 }
 
 export function Vouchers() {
   const { api, can } = useAuth();
-  const [filter, setFilter] = useState<'' | 'unused' | 'redeemed'>('');
+  const toast = useToast();
+  const [filter, setFilter] = useState<'' | 'unused' | 'redeemed' | 'void'>('');
   const list = useAsync(() => api.get<{ vouchers: VoucherRow[] }>(`/v1/vouchers?limit=200${filter ? `&status=${filter}` : ''}`), [filter]);
   const [creating, setCreating] = useState(false);
   const [made, setMade] = useState<{ codes: string[]; plan: string } | null>(null);
+
+  async function cancelVoucher(code: string) {
+    try {
+      await api.post(`/v1/vouchers/${encodeURIComponent(code)}/void`);
+      toast('Voucher cancelled');
+      list.reload();
+    } catch (err) {
+      toast(errorMessage(err), 'bad');
+    }
+  }
 
   return (
     <>
@@ -33,6 +45,7 @@ export function Vouchers() {
               ['', 'All'],
               ['unused', 'Not used'],
               ['redeemed', 'Used'],
+              ['void', 'Cancelled'],
             ] as const
           ).map(([value, label]) => (
             <button key={value} type="button" className="tab" aria-pressed={filter === value} onClick={() => setFilter(value)}>
@@ -51,9 +64,11 @@ export function Vouchers() {
                     <tr>
                       <th>Code</th>
                       <th>Plan</th>
+                      <th>Source</th>
                       <th>Status</th>
                       <th>Created</th>
                       <th>Used</th>
+                      <th />
                     </tr>
                   </thead>
                   <tbody>
@@ -61,9 +76,25 @@ export function Vouchers() {
                       <tr key={v.code}>
                         <td className="mono">{v.code}</td>
                         <td>{v.plan}</td>
-                        <td>{v.status === 'unused' ? <Badge tone="info">Not used</Badge> : v.status === 'redeemed' ? <Badge tone="good">Used</Badge> : <Badge>{v.status}</Badge>}</td>
+                        <td>{v.source === 'guest_payment' ? <Badge tone="info">Guest payment</Badge> : <span className="muted">Batch</span>}</td>
+                        <td>
+                          {v.status === 'unused' ? (
+                            <Badge tone="info">Not used</Badge>
+                          ) : v.status === 'redeemed' ? (
+                            <Badge tone="good">Used</Badge>
+                          ) : v.status === 'void' ? (
+                            <Badge>Cancelled</Badge>
+                          ) : (
+                            <Badge>{v.status}</Badge>
+                          )}
+                        </td>
                         <td>{formatDateTime(v.createdAt)}</td>
                         <td>{v.redeemedAt ? formatDateTime(v.redeemedAt) : '-'}</td>
+                        <td className="num">
+                          {v.status === 'unused' && v.source !== 'guest_payment' && can('vouchers:write') ? (
+                            <ConfirmButton small label="Cancel" confirmLabel="Yes, cancel it" onConfirm={() => cancelVoucher(v.code)} />
+                          ) : null}
+                        </td>
                       </tr>
                     ))}
                   </tbody>

@@ -16,10 +16,21 @@ export interface Config {
   secretsKey: string;
   /** Public https address of this API, used to build payment callback URLs. */
   publicBaseUrl: string | null;
+  /** Which reverse proxies are trusted for visitor addresses. Defaults to loopback (Caddy on this server). */
+  trustProxy: boolean | string;
   /** Written to when routers change, so a system service can reload FreeRADIUS. Optional. */
   radiusReloadFile?: string;
   sms: SmsConfig;
   port: number;
+}
+
+/** TRUST_PROXY is a boolean or a comma-separated list of proxy addresses; empty means loopback only. */
+function parseTrustProxy(value: string | undefined): boolean | string {
+  const v = value?.trim();
+  if (!v) return 'loopback';
+  if (v === 'true') return true;
+  if (v === 'false') return false;
+  return v;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -52,6 +63,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     platformAdminToken,
     secretsKey,
     publicBaseUrl,
+    trustProxy: parseTrustProxy(env.TRUST_PROXY),
     radiusReloadFile: env.RADIUS_RELOAD_FILE || undefined,
     sms: {
       provider,

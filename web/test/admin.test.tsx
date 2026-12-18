@@ -236,3 +236,65 @@ describe('different roles see different things', () => {
     expect(screen.queryByRole('button', { name: 'New plan' })).not.toBeInTheDocument();
   });
 });
+
+describe('batch 3.0 controls', () => {
+  it('lets the owner edit a plan length and limits', async () => {
+    const t = await makeTenant(backend.app, 'ui-plan-edit');
+    const user = userEvent.setup();
+    await signIn(user, 'ui-plan-edit', t.email);
+    await user.click(await screen.findByRole('link', { name: 'Plans' }));
+    await screen.findByRole('heading', { name: 'Plans' });
+    await user.click(screen.getByRole('button', { name: 'New plan' }));
+    const create = await screen.findByRole('dialog');
+    await user.type(within(create).getByLabelText('Plan name'), 'Flexible');
+    await user.type(within(create).getByLabelText('Price (UGX)'), '1000');
+    await user.click(within(create).getByRole('button', { name: 'Create plan' }));
+
+    const row = (await screen.findByText('Flexible')).closest('tr')!;
+    expect(within(row).getByText('1 day')).toBeInTheDocument();
+    await user.click(within(row).getByRole('button', { name: 'Edit' }));
+    const edit = await screen.findByRole('dialog');
+    expect(within(edit).getByLabelText('Lasts')).toHaveValue(1);
+    expect(within(edit).getByLabelText('Unit')).toHaveValue('days');
+    await user.clear(within(edit).getByLabelText('Lasts'));
+    await user.type(within(edit).getByLabelText('Lasts'), '2');
+    await user.type(within(edit).getByLabelText('Data limit (MB)'), '200');
+    await user.clear(within(edit).getByLabelText('Devices at the same time'));
+    await user.type(within(edit).getByLabelText('Devices at the same time'), '3');
+    await user.click(within(edit).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.getByText('2 days')).toBeInTheDocument());
+    expect(screen.getByText('200 MB')).toBeInTheDocument();
+  });
+
+  it('lets the owner change their own password from the top bar', async () => {
+    const t = await makeTenant(backend.app, 'ui-password');
+    const user = userEvent.setup();
+    await signIn(user, 'ui-password', t.email);
+    await screen.findByRole('heading', { name: 'Overview' });
+    await user.click(screen.getByRole('button', { name: 'Change password' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText('Current password'), OWNER_PASSWORD);
+    await user.type(within(dialog).getByLabelText('New password'), 'a-new-long-password');
+    await user.type(within(dialog).getByLabelText('Repeat new password'), 'a-new-long-password');
+    await user.click(within(dialog).getByRole('button', { name: 'Change password' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    await user.type(await screen.findByLabelText('Email'), t.email);
+    await user.type(screen.getByLabelText('Password'), 'a-new-long-password');
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(await screen.findByRole('heading', { name: 'Overview' })).toBeInTheDocument();
+  });
+
+  it('shows a QR poster linking to the hotspot page', async () => {
+    const t = await makeTenant(backend.app, 'ui-poster');
+    const user = userEvent.setup();
+    await signIn(user, 'ui-poster', t.email);
+    await user.click(await screen.findByRole('link', { name: 'Hotspot QR' }));
+    expect(await screen.findByRole('heading', { name: 'Hotspot QR poster' })).toBeInTheDocument();
+    const img = await screen.findByRole('img', {
+      name: /QR code for https:\/\/billing\.example\.test\/p\/ui-poster/,
+    });
+    expect(img.getAttribute('src')).toContain('data:image/svg+xml');
+  });
+});

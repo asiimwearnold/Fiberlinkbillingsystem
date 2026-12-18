@@ -36,11 +36,17 @@ export async function findOrCreateCustomer(
     phone,
   ]);
   if (found.rows[0]) return { customer: found.rows[0], created: false };
+  // The phone may be inserted by another request between the select and the insert (for example a
+  // double-tapped guest checkout). ON CONFLICT makes that a lookup instead of an error.
   const ins = await q.query<CustomerRow>(
-    `insert into customers (tenant_id, phone, name, hotspot_password) values ($1, $2, $3, $4) returning *`,
+    `insert into customers (tenant_id, phone, name, hotspot_password) values ($1, $2, $3, $4)
+     on conflict (tenant_id, phone) do nothing returning *`,
     [tenantId, phone, name ?? null, randomDigits(6)],
   );
-  return { customer: ins.rows[0]!, created: true };
+  if (ins.rows[0]) return { customer: ins.rows[0], created: true };
+  const raced = await q.query<CustomerRow>('select * from customers where tenant_id = $1 and phone = $2', [tenantId, phone]);
+  if (!raced.rows[0]) throw new Error('Could not create or find the customer');
+  return { customer: raced.rows[0], created: false };
 }
 
 export async function getCustomer(q: Queryable, tenantId: string, id: string): Promise<CustomerRow> {

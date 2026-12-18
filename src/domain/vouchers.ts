@@ -29,17 +29,45 @@ export async function createVoucherBatch(
   for (let attempt = 0; attempt < 20 && codes.length < quantity; attempt++) {
     const wanted = new Set<string>();
     while (wanted.size < quantity - codes.length) wanted.add(randomVoucherCode());
-    for (const code of wanted) {
-      const r = await q.query(
-        `insert into vouchers (tenant_id, batch_id, plan_id, code) values ($1, $2, $3, $4)
-         on conflict (code) do nothing returning code`,
-        [tenantId, batchId, planId, code],
-      );
-      if (r.rowCount > 0) codes.push(code);
-    }
+    // One round trip for the whole batch instead of one insert per code.
+    const r = await q.query<{ code: string }>(
+      `insert into vouchers (tenant_id, batch_id, plan_id, code)
+       select $1, $2, $3, c from unnest($4::text[]) as t(c)
+       on conflict (code) do nothing returning code`,
+      [tenantId, batchId, planId, [...wanted]],
+    );
+    for (const row of r.rows) codes.push(row.code);
   }
   if (codes.length < quantity) throw new Error('Could not generate enough unique voucher codes');
   return { batchId, codes };
+}
+
+/** Cancels an unused voucher from a batch. Payment-issued vouchers are left alone. */
+export async function voidVoucher(
+  q: Queryable,
+  tenantId: string,
+  codeInput: string,
+  opts: { ownBatchOf?: string | null } = {},
+): Promise<{ code: string }> {
+  const code = codeInput.trim().toUpperCase();
+  const r = await q.query<{ id: string; status: string; payment_id: string | null; created_by: string | null }>(
+    `select v.id, v.status, v.payment_id, b.created_by
+       from vouchers v left join voucher_batches b on b.id = v.batch_id
+      where v.code = $1 and v.tenant_id = $2
+      for update of v`,
+    [code, tenantId],
+  );
+  const voucher = r.rows[0];
+  if (!voucher) throw notFound('Voucher');
+  if (opts.ownBatchOf && voucher.created_by !== opts.ownBatchOf) throw notFound('Voucher');
+  if (voucher.payment_id) {
+    throw badRequest('payment_voucher', 'Vouchers issued from a payment cannot be cancelled here');
+  }
+  if (voucher.status !== 'unused') {
+    throw conflict('voucher_not_unused', 'Only an unused voucher can be cancelled');
+  }
+  await q.query(`update vouchers set status = 'void' where id = $1`, [voucher.id]);
+  return { code };
 }
 
 export async function redeemVoucher(

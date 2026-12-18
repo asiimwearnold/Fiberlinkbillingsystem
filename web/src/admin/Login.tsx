@@ -43,6 +43,18 @@ export function Login() {
         <a className="login-back-link" href="/">
           ← Back to welcome page
         </a>
+        <div className="login-brand">
+          <span className="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none">
+              <path d="M5 12a16 16 0 0 1 22 0M9 17a10 10 0 0 1 14 0m-10 5a4 4 0 0 1 6 0" stroke="currentColor" strokeLinecap="round" strokeWidth="2.4" />
+              <circle cx="16" cy="26" r="1.7" fill="currentColor" />
+            </svg>
+          </span>
+          <div className="login-brand-copy">
+            <strong>Fiberlink</strong>
+            <small>HOTSPOT BILLING</small>
+          </div>
+        </div>
         <h1>WiFi billing</h1>
         <p className="muted">Sign in to your dashboard</p>
         {notice ? <div className="note note-warn">{notice}</div> : null}

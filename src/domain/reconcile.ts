@@ -28,7 +28,8 @@ export async function reconcilePendingPayments(
   guestSmsFailures: Array<{ paymentId: string; error: unknown }>;
 }> {
   const stale = await db.query<{ id: string }>(
-    `select id from payments where status = 'pending' and created_at < now() - interval '24 hours'`,
+    `select id from payments where status = 'pending' and created_at < now() - interval '24 hours'
+      order by created_at limit 200`,
   );
   for (const row of stale.rows) await failPayment(db, row.id, { reason: 'expired after 24 hours' });
 

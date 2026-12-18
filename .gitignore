@@ -3,3 +3,6 @@ dist
 .env
 web/node_modules
 web/dist
+# Local working aids, not part of the project
+fiberlink.bundle
+project_snapshot.txt

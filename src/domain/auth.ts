@@ -12,6 +12,7 @@ export const PERMISSIONS = [
   'customers:read',
   'customers:write',
   'subscriptions:write',
+  'payments:resolve',
   'vouchers:read',
   'vouchers:write',
   'reports:read',
@@ -34,7 +35,13 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
 };
 
 /** API keys may never hold these, so a leaked key cannot create more keys or staff. */
-export const KEY_FORBIDDEN: Permission[] = ['staff:manage', 'apikeys:manage', 'settings:manage', 'routers:manage'];
+export const KEY_FORBIDDEN: Permission[] = [
+  'staff:manage',
+  'apikeys:manage',
+  'settings:manage',
+  'routers:manage',
+  'payments:resolve',
+];
 
 export const hashPassword = (pw: string) => bcrypt.hash(pw, 10);
 export const verifyPassword = (pw: string, hash: string) => bcrypt.compare(pw, hash);
@@ -65,10 +72,13 @@ export async function createTenantWithOwner(q: Queryable, input: NewTenantInput)
   const existing = await q.query('select 1 from tenants where slug = $1', [input.slug]);
   if (existing.rowCount > 0) throw conflict('slug_taken', 'That slug is already in use');
 
-  const t = await q.query<{ id: string }>('insert into tenants (slug, name) values ($1, $2) returning id', [
-    input.slug,
-    input.name,
-  ]);
+  let t: { rows: Array<{ id: string }> };
+  try {
+    t = await q.query<{ id: string }>('insert into tenants (slug, name) values ($1, $2) returning id', [input.slug, input.name]);
+  } catch (err: any) {
+    if (err?.code === '23505') throw conflict('slug_taken', 'That slug is already in use');
+    throw err;
+  }
   const tenantId = t.rows[0]!.id;
   const hash = await hashPassword(input.ownerPassword);
   const s = await q.query<{ id: string }>(

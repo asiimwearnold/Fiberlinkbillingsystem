@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { createApi, type Api } from '../shared/api';
+import { ApiError, createApi, type Api } from '../shared/api';
 import { dataLabel, displayPhone, formatDateTime, formatDuration, formatMoney, speedLabel, timeLeft } from '../shared/format';
-import { Button, Card, CheckField, CopyButton, Modal, SelectField, Spinner, TextField, ToastProvider, useAsync, useToast } from '../shared/ui';
+import { Button, Card, CheckField, CopyButton, ErrorNote, Modal, SelectField, Spinner, TextField, ToastProvider, useAsync, useToast } from '../shared/ui';
 import { customerMessage } from './messages';
 
 interface PlanInfo {
@@ -32,6 +32,7 @@ interface Me {
 
 const tokenKey = (slug: string) => `portal_token:${slug}`;
 const payKey = (slug: string) => `portal_payment:${slug}`;
+const guestPayKey = (slug: string) => `portal_guest_payment:${slug}`;
 
 export function App({ slug, fetchImpl, pollMs = 3000 }: { slug: string; fetchImpl?: typeof fetch; pollMs?: number }) {
   const [token, setToken] = useState<string | null>(() => window.localStorage.getItem(tokenKey(slug)));
@@ -69,12 +70,26 @@ export function App({ slug, fetchImpl, pollMs = 3000 }: { slug: string; fetchImp
     <ToastProvider>
       <div className="portal">
         <header className="portal-head">
-          <h1>{operator ?? 'WiFi'}</h1>
-          <p>{token ? 'Your account' : 'Get online in a few minutes'}</p>
+          <div className="portal-head-row">
+            <span className="portal-head-mark" aria-hidden="true">
+              <svg viewBox="0 0 32 32" fill="none">
+                <path d="M5 12a16 16 0 0 1 22 0M9 17a10 10 0 0 1 14 0m-10 5a4 4 0 0 1 6 0" stroke="currentColor" strokeLinecap="round" strokeWidth="2.4" />
+                <circle cx="16" cy="26" r="1.7" fill="currentColor" />
+              </svg>
+            </span>
+            <div>
+              <h1>{operator ?? 'WiFi'}</h1>
+              <p>{token ? 'Your account' : 'Get online in a few minutes'}</p>
+            </div>
+          </div>
         </header>
         {plans.error ? (
           <Card>
-            <p>This WiFi page was not found. Check the link you were given.</p>
+            {plans.error instanceof ApiError && plans.error.status === 404 ? (
+              <p>This WiFi page was not found. Check the link you were given.</p>
+            ) : (
+              <ErrorNote error={plans.error} retry={plans.reload} />
+            )}
           </Card>
         ) : plans.data === null ? (
           <Spinner />
@@ -99,6 +114,86 @@ function PlanSummary({ plan }: { plan: PlanInfo }) {
   );
 }
 
+function FiberRequestCard({ slug, api, initialPhone }: { slug: string; api: Api; initialPhone?: string }) {
+  const [name, setName] = useState('');
+  const [phone, setPhone] = useState(initialPhone ?? '');
+  const [location, setLocation] = useState('');
+  const [notes, setNotes] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [sent, setSent] = useState(false);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await api.post(`/portal/${slug}/service-requests`, {
+        service: 'fiber_installation',
+        phone,
+        location,
+        ...(name.trim() ? { name: name.trim() } : {}),
+        ...(notes.trim() ? { notes: notes.trim() } : {}),
+      });
+      setSent(true);
+    } catch (err) {
+      setError(customerMessage(err));
+      setBusy(false);
+    }
+  }
+
+  if (sent) {
+    return (
+      <Card title="Fiber installation">
+        <div className="note note-good" role="status">
+          Request received. Our team will call you to arrange the fiber installation.
+        </div>
+      </Card>
+    );
+  }
+
+  return (
+    <Card title="Need fiber installed?">
+      <p className="muted" style={{ marginBottom: 12 }}>
+        Ask us to bring fiber to your home, shop or office. Leave your number and the team will call you back.
+      </p>
+      {error ? (
+        <div className="note note-bad" role="alert">
+          {error}
+        </div>
+      ) : null}
+      <form onSubmit={submit}>
+        <TextField label="Your name (optional)" value={name} onChange={(e) => setName(e.target.value)} autoComplete="name" />
+        <TextField
+          label="Phone number"
+          placeholder="0772 123 456"
+          inputMode="tel"
+          autoComplete="tel"
+          value={phone}
+          onChange={(e) => setPhone(e.target.value)}
+          required
+        />
+        <TextField
+          label="Where should we install?"
+          placeholder="Area, street or landmark"
+          value={location}
+          onChange={(e) => setLocation(e.target.value)}
+          required
+        />
+        <TextField
+          label="Anything else? (optional)"
+          hint="For example: number of rooms, best time to call"
+          value={notes}
+          onChange={(e) => setNotes(e.target.value)}
+        />
+        <Button type="submit" loading={busy}>
+          Request fiber installation
+        </Button>
+      </form>
+    </Card>
+  );
+}
+
 // ------------------------------------------------------------------- signed out
 
 function Guest({
@@ -119,11 +214,28 @@ function Guest({
   const [signingIn, setSigningIn] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState<PlanInfo | null>(null);
   const [selectedAccountPlan, setSelectedAccountPlan] = useState<PlanInfo | null>(null);
+  const [resumed, setResumed] = useState<{ paymentId: string; phone: string; planId: string } | null>(() => {
+    try {
+      const raw = window.sessionStorage.getItem(guestPayKey(slug));
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+  function closeGuestPayment() {
+    window.sessionStorage.removeItem(guestPayKey(slug));
+    setSelectedPlan(null);
+    setResumed(null);
+  }
+  const resumedPlan = resumed ? plans.find((p) => p.id === resumed.planId) ?? null : null;
   const [voucher, setVoucher] = useState('');
   const [redeemed, setRedeemed] = useState<{ status: 'active' | 'queued'; expiresAt: string } | null>(null);
   const [voucherBusy, setVoucherBusy] = useState(false);
   const [voucherError, setVoucherError] = useState<string | null>(null);
   const methods = useAsync(() => api.get<{ providers: PaymentMethod[] }>(`/portal/${slug}/payment-methods`), [slug]);
+  const dayPlans = plans.filter((p) => p.price > 0 && !p.accountRequired);
+  const accountPlans = plans.filter((p) => p.accountRequired);
+  const freePlans = plans.filter((p) => p.price === 0);
 
   async function redeem(e: FormEvent) {
     e.preventDefault();
@@ -146,31 +258,87 @@ function Guest({
         <Login slug={slug} api={api} onDone={onSignedIn} onBack={() => setSigningIn(false)} />
       ) : (
         <>
-          <Card title="Plans">
-            {plans.length === 0 ? <p className="muted">No plans are on sale right now.</p> : null}
-            {methods.error ? <div className="note note-bad" role="alert">Could not load payment options. Please refresh and try again.</div> : null}
-            {plans.map((p) => (
-              <div className="plan-card" key={p.id}>
-                <div>
-                  <PlanSummary plan={p} />
-                </div>
-                {p.price > 0 ? (
-                  <Button
-                    onClick={() => p.accountRequired ? setSelectedAccountPlan(p) : setSelectedPlan(p)}
-                    disabled={methods.data === null}
-                  >
-                    {p.accountRequired ? 'Pay with subscriber ID' : 'Buy without an account'}
-                  </Button>
-                ) : null}
+          <Card title="Get online">
+            <div className="choice-grid">
+              <div className="choice">
+                <h3>Create an account or sign in</h3>
+                <p className="muted">
+                  Use your phone number and an SMS code. Manage your plan, renew and see your WiFi login again.
+                </p>
+                <Button onClick={() => setSigningIn(true)}>Get started with my phone (SMS code)</Button>
               </div>
-            ))}
+              <div className="choice">
+                <h3>Buy a day voucher</h3>
+                <p className="muted">No account needed. Pay with Mobile Money and get a voucher code by SMS.</p>
+                <Button
+                  variant="secondary"
+                  onClick={() => document.getElementById('day-plans')?.scrollIntoView?.({ behavior: 'smooth' })}
+                >
+                  See day-to-day plans
+                </Button>
+              </div>
+            </div>
           </Card>
-          <Button style={{ width: '100%' }} onClick={() => setSigningIn(true)}>
-            Get started with my phone (SMS code)
-          </Button>
-          <p className="muted" style={{ marginTop: 12, textAlign: 'center' }}>
-            Sign in with an SMS code to manage your account. Short plans can be bought without an account; 30-day and longer plans need a subscriber ID.
-          </p>
+          {methods.error ? (
+            <div className="note note-bad" role="alert">
+              <span>Could not load payment options. Please refresh and try again.</span>
+              <Button variant="secondary" className="btn-small" onClick={methods.reload}>
+                Try again
+              </Button>
+            </div>
+          ) : null}
+          {plans.length === 0 ? (
+            <Card>
+              <p className="muted">No plans are on sale right now.</p>
+            </Card>
+          ) : null}
+          {dayPlans.length > 0 ? (
+            <Card title="Day-to-day plans — no account needed">
+              <div id="day-plans">
+                {dayPlans.map((p) => (
+                  <div className="plan-card" key={p.id}>
+                    <div>
+                      <PlanSummary plan={p} />
+                    </div>
+                    <Button onClick={() => setSelectedPlan(p)} disabled={methods.data === null}>
+                      Buy without an account
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          ) : null}
+          {freePlans.length > 0 ? (
+            <Card title="Free trial">
+              {freePlans.map((p) => (
+                <div className="plan-card" key={p.id}>
+                  <div>
+                    <PlanSummary plan={p} />
+                  </div>
+                  <Button variant="secondary" onClick={() => setSigningIn(true)}>
+                    Sign in to try free
+                  </Button>
+                </div>
+              ))}
+            </Card>
+          ) : null}
+          {accountPlans.length > 0 ? (
+            <Card title="Monthly &amp; longer plans">
+              <p className="muted" style={{ marginBottom: 10 }}>
+                These need your subscriber account ID, given to you by the operator.
+              </p>
+              {accountPlans.map((p) => (
+                <div className="plan-card" key={p.id}>
+                  <div>
+                    <PlanSummary plan={p} />
+                  </div>
+                  <Button onClick={() => setSelectedAccountPlan(p)} disabled={methods.data === null}>
+                    Pay with subscriber ID
+                  </Button>
+                </div>
+              ))}
+            </Card>
+          ) : null}
           <Card title="Redeem a WiFi voucher">
             {redeemed ? (
               <div className="note note-good" role="status">
@@ -194,6 +362,7 @@ function Guest({
               </form>
             )}
           </Card>
+          <FiberRequestCard slug={slug} api={api} />
         </>
       )}
       {selectedPlan ? (
@@ -203,7 +372,18 @@ function Guest({
           plan={selectedPlan}
           providers={methods.data?.providers ?? []}
           pollMs={pollMs}
-          onClose={() => setSelectedPlan(null)}
+          onClose={closeGuestPayment}
+        />
+      ) : resumed && resumedPlan ? (
+        <GuestCheckout
+          slug={slug}
+          api={api}
+          plan={resumedPlan}
+          providers={methods.data?.providers ?? []}
+          pollMs={pollMs}
+          initialPaymentId={resumed.paymentId}
+          initialPhone={resumed.phone}
+          onClose={closeGuestPayment}
         />
       ) : null}
       {selectedAccountPlan ? (
@@ -227,6 +407,8 @@ function GuestCheckout({
   providers,
   pollMs,
   onClose,
+  initialPaymentId,
+  initialPhone,
 }: {
   slug: string;
   api: Api;
@@ -234,10 +416,12 @@ function GuestCheckout({
   providers: PaymentMethod[];
   pollMs: number;
   onClose: () => void;
+  initialPaymentId?: string;
+  initialPhone?: string;
 }) {
-  const [phone, setPhone] = useState('');
+  const [phone, setPhone] = useState(initialPhone ?? '');
   const [provider, setProvider] = useState<PaymentMethod['id']>(providers[0]?.id ?? 'mtn_momo');
-  const [paymentId, setPaymentId] = useState<string | null>(null);
+  const [paymentId, setPaymentId] = useState<string | null>(initialPaymentId ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -251,6 +435,8 @@ function GuestCheckout({
         phone,
         provider,
       });
+      // Remember it for this browser tab, so a refresh does not lose a pending payment.
+      window.sessionStorage.setItem(guestPayKey(slug), JSON.stringify({ paymentId: payment.paymentId, phone, planId: plan.id }));
       setPaymentId(payment.paymentId);
     } catch (err) {
       setError(customerMessage(err));
@@ -754,7 +940,14 @@ function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string;
 
       <Card title="Choose a plan">
         {plans.length === 0 ? <p className="muted">No plans are on sale right now.</p> : null}
-        {methods.error ? <div className="note note-bad" role="alert">Could not load payment options. Please refresh and try again.</div> : null}
+        {methods.error ? (
+          <div className="note note-bad" role="alert">
+            <span>Could not load payment options. Please refresh and try again.</span>
+            <Button variant="secondary" className="btn-small" onClick={methods.reload}>
+              Try again
+            </Button>
+          </div>
+        ) : null}
         {plans.map((p) => (
           <div className="plan-card" key={p.id}>
             <div>
@@ -783,6 +976,8 @@ function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string;
       </Card>
 
       <ReminderToggle slug={slug} api={api} initial={d.reminders ?? true} />
+
+      <FiberRequestCard slug={slug} api={api} initialPhone={d.phone} />
 
       <Button variant="ghost" style={{ width: '100%' }} onClick={onSignOut}>
         Sign out

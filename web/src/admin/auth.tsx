@@ -5,6 +5,7 @@ export interface Me {
   tenant: { slug: string; name: string };
   role: string | null;
   permissions: string[];
+  publicBaseUrl?: string | null;
 }
 
 interface AuthValue {

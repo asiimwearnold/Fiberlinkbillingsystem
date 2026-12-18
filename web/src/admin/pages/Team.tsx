@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { errorMessage } from '../../shared/api';
 import { Async, Badge, Button, Card, ConfirmButton, Modal, SelectField, TextField, useAsync, useToast } from '../../shared/ui';
 import { useAuth } from '../auth';
@@ -24,6 +24,16 @@ export function Team() {
   const toast = useToast();
   const list = useAsync(() => api.get<{ staff: StaffRow[] }>('/v1/staff'), []);
   const [adding, setAdding] = useState(false);
+
+  async function updateStaff(s: StaffRow, body: { role?: string; active?: boolean }, message: string) {
+    try {
+      await api.patch(`/v1/staff/${s.id}`, body);
+      toast(message);
+      list.reload();
+    } catch (err) {
+      toast(errorMessage(err), 'bad');
+    }
+  }
 
   return (
     <>
@@ -55,22 +65,7 @@ export function Team() {
                       </td>
                       <td>{s.active ? <Badge tone="good">Active</Badge> : <Badge>Deactivated</Badge>}</td>
                       <td className="num">
-                        {s.role !== 'owner' && s.active ? (
-                          <ConfirmButton
-                            small
-                            label="Deactivate"
-                            confirmLabel="Yes, deactivate"
-                            onConfirm={async () => {
-                              try {
-                                await api.post(`/v1/staff/${s.id}/deactivate`);
-                                toast(`${s.name} can no longer sign in`);
-                                list.reload();
-                              } catch (err) {
-                                toast(errorMessage(err), 'bad');
-                              }
-                            }}
-                          />
-                        ) : null}
+                        <StaffActions staff={s} onUpdate={updateStaff} />
                       </td>
                     </tr>
                   ))}
@@ -89,6 +84,59 @@ export function Team() {
         />
       ) : null}
     </>
+  );
+}
+
+function StaffActions({
+  staff: s,
+  onUpdate,
+}: {
+  staff: StaffRow;
+  onUpdate: (s: StaffRow, body: { role?: string; active?: boolean }, message: string) => Promise<void>;
+}) {
+  const [role, setRole] = useState(s.role);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => setRole(s.role), [s.role]);
+  if (s.role === 'owner') return null;
+  const dirty = role !== s.role;
+  return (
+    <div className="actions" style={{ justifyContent: 'flex-end' }}>
+      <select className="table-select" aria-label={`Role for ${s.name}`} value={role} onChange={(e) => setRole(e.target.value)}>
+        <option value="manager">Manager</option>
+        <option value="support">Support</option>
+        <option value="agent">Agent</option>
+        <option value="viewer">Viewer</option>
+      </select>
+      {dirty ? (
+        <Button
+          variant="primary"
+          className="btn-small"
+          loading={busy}
+          onClick={async () => {
+            setBusy(true);
+            await onUpdate(s, { role }, `${s.name} is now ${role}`);
+            setBusy(false);
+          }}
+        >
+          Save role
+        </Button>
+      ) : null}
+      {s.active ? (
+        <ConfirmButton
+          small
+          label="Deactivate"
+          confirmLabel="Yes, deactivate"
+          onConfirm={() => onUpdate(s, { active: false }, `${s.name} can no longer sign in`)}
+        />
+      ) : (
+        <ConfirmButton
+          small
+          label="Reactivate"
+          confirmLabel="Yes, reactivate"
+          onConfirm={() => onUpdate(s, { active: true }, `${s.name} can sign in again`)}
+        />
+      )}
+    </div>
   );
 }
 

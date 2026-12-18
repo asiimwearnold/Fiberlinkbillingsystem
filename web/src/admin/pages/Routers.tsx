@@ -306,7 +306,9 @@ function Reveal({ data, onClose }: { data: RouterReveal; onClose: () => void }) 
       </div>
       {!data.radiusApplied ? (
         <div className="note note-info">
-          FreeRADIUS is not installed on this server, so the router is recorded but cannot log customers in yet. This is normal on a preview site.
+          FreeRADIUS is not installed on this server, so the router is recorded but cannot log customers in yet. This is
+          normal on a preview site. On a server installed with <span className="mono">deploy/install-platform.sh</span>,
+          FreeRADIUS is set up automatically.
         </div>
       ) : data.reloadRequested ? (
         <div className="note note-good">FreeRADIUS is restarting itself so it knows about this router. Allow a few seconds.</div>

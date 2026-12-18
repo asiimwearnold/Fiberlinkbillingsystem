@@ -46,7 +46,12 @@ export function Customers() {
         {can('customers:write') ? <Button onClick={() => setAdding(true)}>Add customer</Button> : null}
       </div>
       <Card>
-        <TextField label="Search" placeholder="Phone number or name" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <TextField
+          label="Search"
+          placeholder="Phone number, name or subscriber ID"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
         <Async state={list}>
           {(d) =>
             d.customers.length === 0 ? (
@@ -67,7 +72,19 @@ export function Customers() {
                   </thead>
                   <tbody>
                     {d.customers.map((c) => (
-                      <tr key={c.id} className="clickable" onClick={() => setOpenId(c.id)}>
+                      <tr
+                        key={c.id}
+                        className="clickable"
+                        tabIndex={0}
+                        onClick={() => setOpenId(c.id)}
+                        onKeyDown={(e) => {
+                          if (e.target !== e.currentTarget) return;
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setOpenId(c.id);
+                          }
+                        }}
+                      >
                         <td>
                           <button type="button" className="btn btn-ghost btn-small" onClick={() => setOpenId(c.id)} aria-label={`Open ${displayPhone(c.phone)}`}>
                             {displayPhone(c.phone)}

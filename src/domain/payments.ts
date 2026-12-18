@@ -61,7 +61,7 @@ async function ensurePaymentVoucher(q: Queryable, tenantId: string, planId: stri
 export async function settlePayment(
   db: Db,
   paymentId: string,
-  opts: { providerRef?: string; raw?: unknown } = {},
+  opts: { providerRef?: string; raw?: unknown; allowReview?: boolean } = {},
 ): Promise<SubscriptionRow | null> {
   return db.tx(async (q) => {
     const p = await q.query<{
@@ -75,6 +75,9 @@ export async function settlePayment(
     const payment = p.rows[0];
     if (!payment) throw notFound('Payment');
     if (payment.status === 'failed') throw conflict('payment_failed', 'This payment already failed');
+    if (payment.status === 'review' && !opts.allowReview) {
+      throw conflict('payment_needs_review', 'This payment is waiting for a person to check it');
+    }
 
     const tenant = (await q.query<{ id: string; slug: string }>('select id, slug from tenants where id = $1', [
       payment.tenant_id,
@@ -95,8 +98,45 @@ export async function settlePayment(
       await ensurePaymentVoucher(q, payment.tenant_id, payment.plan_id, payment.id);
       return null;
     }
-    return activatePlan(q, tenant, payment.customer_id, payment.plan_id, { source: 'payment', paymentId });
+    // A plan the customer already paid for stays honoured even if it was deactivated or made free
+    // while the payment was pending. The payment row keeps the amount and currency that were charged.
+    return activatePlan(q, tenant, payment.customer_id, payment.plan_id, {
+      source: 'payment',
+      paymentId,
+      allowInactivePlan: true,
+    });
   });
+}
+
+/**
+ * An operator resolves a payment held for review: approve it (grant what was paid for) or reject it
+ * (mark it failed). Both decisions are explicit and audited by the caller.
+ */
+export async function resolveReviewPayment(
+  db: Db,
+  tenantId: string,
+  paymentId: string,
+  action: 'approve' | 'reject',
+): Promise<{ status: 'succeeded' | 'failed' }> {
+  const found = await db.query<{ status: string }>('select status from payments where id = $1 and tenant_id = $2', [
+    paymentId,
+    tenantId,
+  ]);
+  const payment = found.rows[0];
+  if (!payment) throw notFound('Payment');
+  if (payment.status !== 'review') throw conflict('not_in_review', 'This payment is not waiting for review');
+
+  if (action === 'reject') {
+    const updated = await db.query(
+      `update payments set status = 'failed', completed_at = now()
+        where id = $1 and tenant_id = $2 and status = 'review'`,
+      [paymentId, tenantId],
+    );
+    if (updated.rowCount === 0) throw conflict('not_in_review', 'This payment is not waiting for review');
+    return { status: 'failed' };
+  }
+  await settlePayment(db, paymentId, { allowReview: true });
+  return { status: 'succeeded' };
 }
 
 export async function failPayment(q: Queryable, paymentId: string, raw?: unknown): Promise<void> {
