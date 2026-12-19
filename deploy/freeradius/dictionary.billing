@@ -1,3 +1,5 @@
 # Local attributes used by the billing platform (numbers 3000 and up are for local use).
 ATTRIBUTE	Billing-Data-Cap	3201	integer
 ATTRIBUTE	Billing-Data-Used	3202	integer
+ATTRIBUTE	Billing-Session-Cap	3203	integer
+ATTRIBUTE	Billing-Session-Used	3204	integer

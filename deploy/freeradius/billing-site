@@ -36,6 +36,9 @@ server billing {
 		# Rejects when the data allowance is used up; otherwise tells the router how much is left.
 		billing_data
 
+		# Sends Session-Timeout for the paid time left and rejects when it is used up.
+		billing_session_time
+
 		# Close sessions the router never reported as stopped, so a dropped connection
 		# does not block the customer from logging in again.
 		if (User-Name) {

@@ -155,7 +155,7 @@ export function Overview() {
           <>
             <SetupChecklist summary={s} trafficState={traffic.data?.state} can={can} />
             <div className="stats">
-              <Stat label="Money received" value={formatMoney(s.revenue30d, s.currency)} hint="Mobile money · last 30 days" accent />
+              <Stat label="Money received" value={formatMoney(s.revenue30d, s.currency)} hint="All payment methods · last 30 days" accent />
               <Stat label="Active subscriptions" value={s.activeSubscriptions} hint="Plans running now" />
               <Stat label="Total subscribers" value={s.customers} />
               <Stat label="New subscribers" value={s.newCustomers30d} hint="Last 30 days" />

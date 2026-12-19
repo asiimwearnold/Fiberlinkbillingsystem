@@ -1,6 +1,7 @@
 import type { Db, Queryable } from '../db.js';
+import { disconnectCustomerSessions, throttleCustomerSessions, type CoaOptions } from './coa.js';
 import { badRequest, conflict, notFound } from './errors.js';
-import { radiusUsername, radiusVoucherUsername, removeRadiusAccess, writeRadiusAccess } from './radius.js';
+import { GRACE_RATE_LIMIT, radiusUsername, radiusVoucherUsername, removeRadiusAccess, writeRadiusAccess } from './radius.js';
 
 export interface SubscriptionRow {
   id: string;
@@ -9,7 +10,9 @@ export interface SubscriptionRow {
   plan_id: string;
   starts_at: Date;
   expires_at: Date;
-  status: 'active' | 'queued' | 'expired' | 'cancelled';
+  grace_until: Date | null;
+  data_cap_applied_at: Date | null;
+  status: 'active' | 'queued' | 'grace' | 'expired' | 'cancelled';
   source: 'payment' | 'voucher' | 'admin' | 'free';
   payment_id: string | null;
   voucher_id: string | null;
@@ -102,11 +105,15 @@ export async function activatePlan(
       opts.voucherId ?? null,
     ],
   );
-  if (status === 'active') await syncCustomerAccess(q, customerId);
+  if (status === 'active') {
+    // A new plan ends any slow grace window left from the previous one.
+    await q.query(`update subscriptions set status = 'expired' where customer_id = $1 and status = 'grace'`, [customerId]);
+    await syncCustomerAccess(q, customerId);
+  }
   return ins.rows[0]!;
 }
 
-/** Makes FreeRADIUS match the customer's current active subscription (or lack of one). */
+/** Makes FreeRADIUS match the customer's current plan (or slow grace window, or lack of access). */
 export async function syncCustomerAccess(q: Queryable, customerId: string): Promise<void> {
   const c = await q.query<{ phone: string; hotspot_password: string; slug: string }>(
     `select c.phone, c.hotspot_password, t.slug from customers c join tenants t on t.id = c.tenant_id where c.id = $1`,
@@ -129,32 +136,50 @@ export async function syncCustomerAccess(q: Queryable, customerId: string): Prom
   const a = await q.query<{
     starts_at: Date;
     expires_at: Date;
+    grace_until: Date | null;
+    status: string;
+    data_cap_applied_at: Date | null;
     rate_limit: string | null;
     data_cap_mb: number | null;
+    throttle_rate: string | null;
     shared_users: number;
     voucher_code: string | null;
     payment_voucher: boolean;
   }>(
-    `select s.starts_at, s.expires_at, p.rate_limit, p.data_cap_mb, p.shared_users,
+    `select s.starts_at, s.expires_at, s.grace_until, s.status, s.data_cap_applied_at,
+            p.rate_limit, p.data_cap_mb, p.throttle_rate, p.shared_users,
             v.code as voucher_code, (v.payment_id is not null) as payment_voucher
        from subscriptions s join plans p on p.id = s.plan_id
        left join vouchers v on v.id = s.voucher_id
-      where s.customer_id = $1 and s.status = 'active'`,
+      where s.customer_id = $1 and s.status in ('active', 'grace')
+      order by case when s.status = 'active' then 0 else 1 end
+      limit 1`,
     [customerId],
   );
   const active = a.rows[0];
   if (!active) return;
+  const grace = active.status === 'grace';
+  const expiresAt = grace ? active.grace_until : active.expires_at;
+  if (!expiresAt) return;
   const username = active.payment_voucher && active.voucher_code
     ? radiusVoucherUsername(customer.slug, active.voucher_code)
     : phoneUsername;
+  const throttled = !grace && Boolean(active.throttle_rate) && active.data_cap_applied_at != null;
+  const paidSeconds = Math.max(
+    1,
+    Math.round((new Date(active.expires_at).getTime() - new Date(active.starts_at).getTime()) / 1000),
+  );
   await writeRadiusAccess(q, {
     username,
     password: active.payment_voucher && active.voucher_code ? active.voucher_code : customer.hotspot_password,
-    startsAt: new Date(active.starts_at),
-    expiresAt: new Date(active.expires_at),
-    rateLimit: active.rate_limit,
-    dataCapMb: active.data_cap_mb,
+    startsAt: new Date(grace ? active.expires_at : active.starts_at),
+    expiresAt: new Date(expiresAt),
+    rateLimit: grace ? GRACE_RATE_LIMIT : throttled ? active.throttle_rate : active.rate_limit,
+    // The router's data counter is only used when there is no slow-down speed; plans with a
+    // throttle speed are counted by the app, which also handles limits above 4 GB.
+    dataCapMb: grace || active.throttle_rate ? null : active.data_cap_mb,
     sharedUsers: active.shared_users,
+    sessionCapSeconds: grace ? null : paidSeconds,
   });
 }
 
@@ -170,13 +195,75 @@ export async function cancelSubscription(q: Queryable, tenantId: string, subscri
   return sub;
 }
 
-/** Expires finished subscriptions, starts queued ones, and re-syncs RADIUS. Run every minute. */
-export async function advanceSubscriptions(db: Db, now = new Date()): Promise<{ expired: number; promoted: number }> {
-  return db.tx(async (q) => {
-    const iso = now.toISOString();
-    const expired = await q.query<{ customer_id: string }>(
+/** Tells routers their live sessions changed: cut them, or slow them into the grace window. */
+async function notifySessions(db: Db, cut: string[], graced: string[], coa: CoaOptions): Promise<void> {
+  const ids = [...new Set([...cut, ...graced])].slice(0, 25);
+  if (ids.length === 0) return;
+  const rows = await db.query<{ id: string; tenant_id: string; slug: string }>(
+    `select c.id, c.tenant_id, t.slug
+       from customers c join tenants t on t.id = c.tenant_id
+      where c.id = any($1::uuid[])`,
+    [ids],
+  );
+  const cutSet = new Set(cut);
+  for (const row of rows.rows) {
+    try {
+      if (cutSet.has(row.id)) {
+        await disconnectCustomerSessions(db, row.tenant_id, row.slug, row.id, coa);
+      } else {
+        await throttleCustomerSessions(db, row.tenant_id, row.slug, row.id, GRACE_RATE_LIMIT, coa);
+      }
+    } catch {
+      // Best effort: RADIUS rows already say the right thing, so the next login is correct too.
+    }
+  }
+}
+
+/**
+ * Expires finished subscriptions (after a slow grace window when the plan has one), starts queued
+ * ones, re-syncs RADIUS and asks routers to drop or slow live sessions. Run every minute.
+ */
+export async function advanceSubscriptions(
+  db: Db,
+  now = new Date(),
+  opts: { coa?: CoaOptions } = {},
+): Promise<{ expired: number; promoted: number }> {
+  const iso = now.toISOString();
+  const result = await db.tx(async (q) => {
+    // Active plans that end now and do not get a grace window: grace is off, grace is already
+    // over, or a queued plan is waiting to take over.
+    const expiredActive = await q.query<{ customer_id: string }>(
+      `update subscriptions s
+          set status = 'expired'
+         from plans p
+        where p.id = s.plan_id
+          and s.status = 'active'
+          and s.expires_at <= $1::timestamptz
+          and (
+            p.grace_minutes = 0
+            or s.expires_at + (p.grace_minutes * interval '1 minute') <= $1::timestamptz
+            or exists (select 1 from subscriptions q where q.customer_id = s.customer_id and q.status = 'queued')
+          )
+        returning s.customer_id`,
+      [iso],
+    );
+    // The paid part is over: keep slow WiFi on until grace_until.
+    const graced = await q.query<{ customer_id: string }>(
+      `update subscriptions s
+          set status = 'grace', grace_until = s.expires_at + (p.grace_minutes * interval '1 minute')
+         from plans p
+        where p.id = s.plan_id
+          and s.status = 'active'
+          and p.grace_minutes > 0
+          and s.expires_at <= $1::timestamptz
+          and s.expires_at + (p.grace_minutes * interval '1 minute') > $1::timestamptz
+        returning s.customer_id`,
+      [iso],
+    );
+    const expiredGrace = await q.query<{ customer_id: string }>(
       `update subscriptions set status = 'expired'
-        where status = 'active' and expires_at <= $1::timestamptz returning customer_id`,
+        where status = 'grace' and grace_until <= $1::timestamptz
+        returning customer_id`,
       [iso],
     );
     const promoted = await q.query<{ customer_id: string }>(
@@ -189,8 +276,34 @@ export async function advanceSubscriptions(db: Db, now = new Date()): Promise<{ 
         ) returning customer_id`,
       [iso],
     );
-    const affected = new Set([...expired.rows, ...promoted.rows].map((r) => r.customer_id));
+    // A plan that started (queued) while a grace window was open replaces the slow access.
+    const graceAfterPromotion = await q.query<{ customer_id: string }>(
+      `update subscriptions s
+          set status = 'expired'
+        where s.status = 'grace'
+          and exists (select 1 from subscriptions a where a.customer_id = s.customer_id and a.status = 'active')
+        returning s.customer_id`,
+    );
+    const affected = new Set(
+      [...expiredActive.rows, ...graced.rows, ...expiredGrace.rows, ...promoted.rows, ...graceAfterPromotion.rows].map(
+        (r) => r.customer_id,
+      ),
+    );
     for (const id of affected) await syncCustomerAccess(q, id);
-    return { expired: expired.rowCount, promoted: promoted.rowCount };
+    const cut = [
+      ...new Set([...expiredActive.rows, ...expiredGrace.rows, ...promoted.rows, ...graceAfterPromotion.rows].map((r) => r.customer_id)),
+    ];
+    return {
+      expired:
+        expiredActive.rowCount + graced.rowCount + expiredGrace.rowCount + graceAfterPromotion.rowCount,
+      promoted: promoted.rowCount,
+      cut,
+      graced: [...new Set(graced.rows.map((r) => r.customer_id))],
+    };
   });
+
+  if (opts.coa?.enabled && (result.cut.length || result.graced.length)) {
+    await notifySessions(db, result.cut, result.graced, opts.coa).catch(() => undefined);
+  }
+  return { expired: result.expired, promoted: result.promoted };
 }

@@ -189,6 +189,7 @@ setup_freeradius() {
   rm -f "$FR_DIR/mods-enabled/sql" "$FR_DIR/sites-enabled/default"
   install -m 640 -o root -g freerad "$SRC_DIR/deploy/freeradius/billing-sql" "$FR_DIR/mods-enabled/billing-sql"
   install -m 640 -o root -g freerad "$SRC_DIR/deploy/freeradius/billing-counters" "$FR_DIR/mods-enabled/billing-counters"
+  install -m 640 -o root -g freerad "$SRC_DIR/deploy/freeradius/billing-session-counter" "$FR_DIR/mods-enabled/billing-session-counter"
   install -m 640 -o root -g freerad "$SRC_DIR/deploy/freeradius/billing-site" "$FR_DIR/sites-available/billing"
   install -m 644 -o root -g freerad "$SRC_DIR/deploy/freeradius/dictionary.billing" "$FR_DIR/dictionary.billing"
   sed -i -e "s|__DB_USER__|${DB_USER}|" -e "s|__DB_PASS__|${DB_PASS}|" -e "s|__DB_NAME__|${DB_NAME}|" "$FR_DIR/mods-enabled/billing-sql"

@@ -77,3 +77,11 @@ export function dataLabel(mb: number | null): string {
   if (mb === null) return 'Unlimited data';
   return mb >= 1000 ? `${mb / 1000} GB` : `${mb} MB`;
 }
+
+/** How a payment was made, in words operators and customers recognise. */
+export function paymentMethodLabel(method: string): string {
+  if (method === 'mtn_momo') return 'MTN MoMo';
+  if (method === 'cash') return 'Cash';
+  if (method === 'manual') return 'Other (manual)';
+  return method;
+}

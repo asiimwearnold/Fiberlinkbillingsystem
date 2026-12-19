@@ -20,6 +20,8 @@ export interface Config {
   trustProxy: boolean | string;
   /** Written to when routers change, so a system service can reload FreeRADIUS. Optional. */
   radiusReloadFile?: string;
+  /** RADIUS CoA/Disconnect requests sent to routers (off by default; needs a pilot check first). */
+  coa: { enabled: boolean; port: number; timeoutMs: number };
   sms: SmsConfig;
   port: number;
 }
@@ -56,6 +58,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const publicBaseUrl = env.PUBLIC_BASE_URL ? env.PUBLIC_BASE_URL.replace(/\/+$/, '') : null;
   if (publicBaseUrl && !publicBaseUrl.startsWith('https://')) problems.push('PUBLIC_BASE_URL must start with https://');
 
+  const coaEnabled = env.RADIUS_COA_ENABLED === 'true' || env.RADIUS_COA_ENABLED === '1';
+  const coaPort = Number(env.RADIUS_COA_PORT ?? 3799);
+  if (!Number.isInteger(coaPort) || coaPort < 1 || coaPort > 65535) problems.push('RADIUS_COA_PORT must be a port number');
+  const coaTimeout = Number(env.RADIUS_COA_TIMEOUT_MS ?? 1500);
+  if (!Number.isFinite(coaTimeout) || coaTimeout < 100) problems.push('RADIUS_COA_TIMEOUT_MS must be at least 100');
+
   if (problems.length) throw new Error('Invalid configuration: ' + problems.join('; '));
   return {
     databaseUrl,
@@ -65,6 +73,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     publicBaseUrl,
     trustProxy: parseTrustProxy(env.TRUST_PROXY),
     radiusReloadFile: env.RADIUS_RELOAD_FILE || undefined,
+    coa: { enabled: coaEnabled, port: coaPort, timeoutMs: coaTimeout },
     sms: {
       provider,
       username: env.AT_USERNAME,

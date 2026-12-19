@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { loadConfig } from './config.js';
 import { createPgDb } from './db.js';
 import { cleanupExpiredData } from './domain/cleanup.js';
+import { enforceDataCaps } from './domain/fup.js';
 import { reconcilePendingPayments } from './domain/reconcile.js';
 import { sendExpiryReminders } from './domain/reminders.js';
 import { parseSecretsKey } from './domain/secrets.js';
@@ -62,6 +63,7 @@ export async function createAppRuntime(options: CreateAppRuntimeOptions = {}) {
     webRoot,
     trustProxy: config.trustProxy,
     radiusReloadFile: config.radiusReloadFile,
+    coa: config.coa,
   });
   return { app, db, config, sms };
 }
@@ -76,8 +78,10 @@ export async function startServer(options: StartServerOptions = {}) {
       if (running) return;
       running = true;
       try {
-        const subs = await advanceSubscriptions(db);
+        const subs = await advanceSubscriptions(db, new Date(), { coa: config.coa });
         if (subs.expired || subs.promoted) app.log.info(subs, 'subscriptions advanced');
+        const fup = await enforceDataCaps(db, { coa: config.coa });
+        if (fup.throttled) app.log.info(fup, 'data caps reached; customers slowed');
         const pays = await reconcilePendingPayments(db, { secretsKey, sms });
         if (pays.settled || pays.expired || pays.guestSmsSent) {
           app.log.info(

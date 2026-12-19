@@ -167,6 +167,8 @@ export function mikrotikCommands(opts: { slug: string; nasIp: string; secret: st
   return [
     `/radius add service=hotspot address=${server} src-address=${opts.nasIp} secret="${opts.secret}" timeout=3s comment="billing"`,
     `/ip hotspot profile set [find] use-radius=yes radius-accounting=yes radius-interim-update=5m radius-default-domain=${opts.slug}.wifi`,
+    // Lets the server cut or slow a live session (CoA). Harmless when CoA is off on the server.
+    '/radius incoming set accept=yes port=3799',
   ].join('\n');
 }
 

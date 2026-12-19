@@ -1,7 +1,34 @@
 import type { Db, Queryable } from '../db.js';
-import { conflict, notFound } from './errors.js';
+import { badRequest, conflict, notFound } from './errors.js';
 import { activatePlan, type SubscriptionRow } from './subscriptions.js';
 import { randomVoucherCode } from './util.js';
+
+/** Ways staff can record money they took themselves (as opposed to a mobile money provider). */
+export const MANUAL_PAYMENT_METHODS = ['cash', 'manual'] as const;
+export type ManualPaymentMethod = (typeof MANUAL_PAYMENT_METHODS)[number];
+
+/** A short, human-friendly receipt number that never repeats within one operator. */
+export const receiptNumber = (n: number) => `R-${String(n).padStart(6, '0')}`;
+
+/** Counts up per operator (payment receipts now, invoices later), safely under concurrency. */
+export async function nextCounter(q: Queryable, tenantId: string, kind: string): Promise<number> {
+  const r = await q.query<{ value: number }>(
+    `insert into tenant_counters (tenant_id, kind, value) values ($1, $2, 1)
+     on conflict (tenant_id, kind) do update set value = tenant_counters.value + 1
+     returning value`,
+    [tenantId, kind],
+  );
+  return Number(r.rows[0]!.value);
+}
+
+/** Gives a payment its receipt number once, even if called again later. */
+async function ensureReceiptNo(q: Queryable, tenantId: string, paymentId: string): Promise<string> {
+  const cur = await q.query<{ receipt_no: string | null }>('select receipt_no from payments where id = $1', [paymentId]);
+  if (cur.rows[0]?.receipt_no) return cur.rows[0].receipt_no;
+  const no = receiptNumber(await nextCounter(q, tenantId, 'payment_receipt'));
+  await q.query('update payments set receipt_no = $2 where id = $1 and receipt_no is null', [paymentId, no]);
+  return no;
+}
 
 export async function createPendingPayment(
   q: Queryable,
@@ -53,59 +80,112 @@ async function ensurePaymentVoucher(q: Queryable, tenantId: string, planId: stri
   throw new Error('Could not generate a unique guest voucher code');
 }
 
+type SettleOptions = { providerRef?: string; raw?: unknown; allowReview?: boolean };
+
 /**
  * Marks a payment succeeded and grants its access, atomically. Guest payments
  * issue a voucher; subscriber-account payments activate the plan directly.
  * Callers must have confirmed the payment with the provider first.
  */
-export async function settlePayment(
-  db: Db,
-  paymentId: string,
-  opts: { providerRef?: string; raw?: unknown; allowReview?: boolean } = {},
-): Promise<SubscriptionRow | null> {
-  return db.tx(async (q) => {
-    const p = await q.query<{
-      id: string;
-      tenant_id: string;
-      customer_id: string;
-      plan_id: string;
-      status: string;
-      guest_checkout: boolean;
-    }>('select id, tenant_id, customer_id, plan_id, status, guest_checkout from payments where id = $1 for update', [paymentId]);
-    const payment = p.rows[0];
-    if (!payment) throw notFound('Payment');
-    if (payment.status === 'failed') throw conflict('payment_failed', 'This payment already failed');
-    if (payment.status === 'review' && !opts.allowReview) {
-      throw conflict('payment_needs_review', 'This payment is waiting for a person to check it');
-    }
+export async function settlePayment(db: Db, paymentId: string, opts: SettleOptions = {}): Promise<SubscriptionRow | null> {
+  return db.tx((q) => settlePaymentTx(q, paymentId, opts));
+}
 
-    const tenant = (await q.query<{ id: string; slug: string }>('select id, slug from tenants where id = $1', [
-      payment.tenant_id,
-    ])).rows[0]!;
+/** The body of settlePayment, run on a connection the caller already opened a transaction on. */
+async function settlePaymentTx(q: Queryable, paymentId: string, opts: SettleOptions): Promise<SubscriptionRow | null> {
+  const p = await q.query<{
+    id: string;
+    tenant_id: string;
+    customer_id: string;
+    plan_id: string;
+    status: string;
+    guest_checkout: boolean;
+  }>('select id, tenant_id, customer_id, plan_id, status, guest_checkout from payments where id = $1 for update', [paymentId]);
+  const payment = p.rows[0];
+  if (!payment) throw notFound('Payment');
+  if (payment.status === 'failed') throw conflict('payment_failed', 'This payment already failed');
+  if (payment.status === 'review' && !opts.allowReview) {
+    throw conflict('payment_needs_review', 'This payment is waiting for a person to check it');
+  }
 
-    if (payment.status === 'pending' || payment.status === 'review') {
-      if (payment.guest_checkout) {
-        await ensurePaymentVoucher(q, payment.tenant_id, payment.plan_id, payment.id);
-      }
-      await q.query(
-        `update payments set status = 'succeeded', completed_at = now(),
-                provider_ref = coalesce($2, provider_ref), raw = coalesce($3::jsonb, raw)
-          where id = $1`,
-        [paymentId, opts.providerRef ?? null, opts.raw === undefined ? null : JSON.stringify(opts.raw)],
-      );
-    }
+  const tenant = (await q.query<{ id: string; slug: string }>('select id, slug from tenants where id = $1', [
+    payment.tenant_id,
+  ])).rows[0]!;
+
+  if (payment.status === 'pending' || payment.status === 'review') {
     if (payment.guest_checkout) {
       await ensurePaymentVoucher(q, payment.tenant_id, payment.plan_id, payment.id);
-      return null;
     }
-    // A plan the customer already paid for stays honoured even if it was deactivated or made free
-    // while the payment was pending. The payment row keeps the amount and currency that were charged.
-    return activatePlan(q, tenant, payment.customer_id, payment.plan_id, {
-      source: 'payment',
-      paymentId,
-      allowInactivePlan: true,
-    });
+    await q.query(
+      `update payments set status = 'succeeded', completed_at = now(),
+              provider_ref = coalesce($2, provider_ref), raw = coalesce($3::jsonb, raw)
+        where id = $1`,
+      [paymentId, opts.providerRef ?? null, opts.raw === undefined ? null : JSON.stringify(opts.raw)],
+    );
+  }
+  await ensureReceiptNo(q, payment.tenant_id, payment.id);
+  if (payment.guest_checkout) {
+    await ensurePaymentVoucher(q, payment.tenant_id, payment.plan_id, payment.id);
+    return null;
+  }
+  // A plan the customer already paid for stays honoured even if it was deactivated or made free
+  // while the payment was pending. The payment row keeps the amount and currency that were charged.
+  return activatePlan(q, tenant, payment.customer_id, payment.plan_id, {
+    source: 'payment',
+    paymentId,
+    allowInactivePlan: true,
   });
+}
+
+export interface ManualPaymentInput {
+  customerId: string;
+  planId: string;
+  method: ManualPaymentMethod;
+  note?: string | null;
+  /** The staff member who took the money; null when recorded through an API key. */
+  recordedBy: string | null;
+}
+
+/**
+ * Records money a staff member took themselves (for example cash at the counter) and grants the
+ * plan in the same transaction. The amount is the plan price, so totals and receipts agree with
+ * the price list. Callers run this inside a transaction so the payment, plan and audit entry land
+ * together.
+ */
+export async function recordManualPayment(
+  q: Queryable,
+  tenantId: string,
+  input: ManualPaymentInput,
+): Promise<{
+  paymentId: string;
+  receiptNo: string;
+  planName: string;
+  amount: number;
+  currency: string;
+  subscription: SubscriptionRow;
+}> {
+  const planRes = await q.query<{ id: string; name: string; price: number; currency: string; active: boolean }>(
+    'select id, name, price, currency, active from plans where id = $1 and tenant_id = $2',
+    [input.planId, tenantId],
+  );
+  const plan = planRes.rows[0];
+  if (!plan) throw notFound('Plan');
+  if (!plan.active) throw badRequest('plan_inactive', 'This plan is not available');
+  if (plan.price <= 0) throw badRequest('plan_free', 'This plan is free. Give it without recording a payment.');
+
+  const customer = await q.query('select 1 from customers where id = $1 and tenant_id = $2', [input.customerId, tenantId]);
+  if (!customer.rows[0]) throw notFound('Customer');
+
+  const ins = await q.query<{ id: string }>(
+    `insert into payments (tenant_id, customer_id, plan_id, provider, amount, currency, recorded_by, note)
+     values ($1, $2, $3, $4, $5, $6, $7, $8) returning id`,
+    [tenantId, input.customerId, plan.id, input.method, plan.price, plan.currency, input.recordedBy, input.note?.trim() || null],
+  );
+  const paymentId = ins.rows[0]!.id;
+  const subscription = await settlePaymentTx(q, paymentId, {});
+  if (!subscription) throw new Error('A manual payment did not activate a plan');
+  const receiptNo = await ensureReceiptNo(q, tenantId, paymentId);
+  return { paymentId, receiptNo, planName: plan.name, amount: plan.price, currency: plan.currency, subscription };
 }
 
 /**

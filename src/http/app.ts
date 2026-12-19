@@ -12,6 +12,13 @@ import type { Config } from '../config.js';
 import type { Db } from '../db.js';
 import { audit } from '../domain/audit.js';
 import {
+  MAX_WALLET_ADJUSTMENT,
+  adjustWallet,
+  getWallet,
+  listAgents,
+} from '../domain/agents.js';
+import { DEFAULT_COA, disconnectCustomerSessions, type CoaOptions } from '../domain/coa.js';
+import {
   KEY_FORBIDDEN,
   PERMISSIONS,
   ROLE_PERMISSIONS,
@@ -33,13 +40,27 @@ import {
 } from '../domain/customers.js';
 import { AppError, badRequest, conflict, forbidden, notFound, unauthorized } from '../domain/errors.js';
 import { confirmPayment, type ConfirmResult } from '../domain/payment-confirm.js';
-import { createPendingPayment, failPayment, resolveReviewPayment } from '../domain/payments.js';
+import {
+  MANUAL_PAYMENT_METHODS,
+  createPendingPayment,
+  failPayment,
+  recordManualPayment,
+  resolveReviewPayment,
+} from '../domain/payments.js';
 import { sendGuestAccessToken } from '../domain/guest-delivery.js';
 import { requestOtp, verifyOtp } from '../domain/portal.js';
 import { maskSecret, parseSecretsKey } from '../domain/secrets.js';
 import { radiusUsername } from '../domain/radius.js';
 import { createPlan, listPlans, updatePlan } from '../domain/plans.js';
-import { defaultCurrency, revenueDaily, summary } from '../domain/reports.js';
+import {
+  defaultCurrency,
+  paymentsCsv,
+  paymentsForExport,
+  revenueByMethod,
+  revenueByPlan,
+  revenueDaily,
+  summary,
+} from '../domain/reports.js';
 import {
   MAX_REMINDERS_PER_OPERATOR_PER_DAY,
   MIN_REMINDER_PLAN_MINUTES,
@@ -61,6 +82,7 @@ import {
   rotateRouterSecret,
 } from '../domain/routers.js';
 import { radiusTraffic } from '../domain/traffic.js';
+import { customerUsage } from '../domain/usage.js';
 import { listTenants, setTenantStatus } from '../domain/tenants.js';
 import {
   SERVICE_REQUEST_STATUSES,
@@ -107,6 +129,8 @@ export interface BuildOptions {
   publicPaymentPromptsPerHour?: number;
   /** File the server writes to when routers change, so a small service can reload FreeRADIUS. */
   radiusReloadFile?: string;
+  /** RADIUS CoA/Disconnect requests sent to routers. Off unless configured. */
+  coa?: CoaOptions;
   /** Folder holding the built dashboard and portal (admin.html, portal.html, assets/). Omit to serve the API only. */
   webRoot?: string;
 }
@@ -122,6 +146,7 @@ const pagination = z.object({
 export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
   const { db, config } = opts;
   const secretsKey = parseSecretsKey(config.secretsKey);
+  const coa = opts.coa ?? DEFAULT_COA;
   // Behind Caddy every connection comes from 127.0.0.1; trusting loopback restores the visitor's real
   // address so the per-visitor rate limits stay per visitor. Other peers cannot spoof X-Forwarded-For.
   const app = Fastify({ logger: opts.logger ?? false, trustProxy: opts.trustProxy ?? 'loopback' });
@@ -450,7 +475,10 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
         price: z.number().int().min(0),
         durationMinutes: z.number().int().min(1).max(525600),
         rateLimit: z.string().regex(/^[0-9]+[kKmM]?\/[0-9]+[kKmM]?$/).nullable().optional(),
-        dataCapMb: z.number().int().min(1).max(4000).nullable().optional(),
+        dataCapMb: z.number().int().min(1).max(1048576).nullable().optional(),
+        throttleRate: z.string().regex(/^[0-9]+[kKmM]?\/[0-9]+[kKmM]?$/).nullable().optional(),
+        graceMinutes: z.number().int().min(0).max(10080).optional(),
+        agentPrice: z.number().int().min(0).max(1_000_000_000).nullable().optional(),
         sharedUsers: z.number().int().min(1).max(10).optional(),
         maxFreePerCustomer: z.number().int().min(1).nullable().optional(),
       })
@@ -472,7 +500,10 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
         active: z.boolean().optional(),
         rateLimit: z.string().regex(/^[0-9]+[kKmM]?\/[0-9]+[kKmM]?$/).nullable().optional(),
         durationMinutes: z.number().int().min(1).max(525600).optional(),
-        dataCapMb: z.number().int().min(1).max(4000).nullable().optional(),
+        dataCapMb: z.number().int().min(1).max(1048576).nullable().optional(),
+        throttleRate: z.string().regex(/^[0-9]+[kKmM]?\/[0-9]+[kKmM]?$/).nullable().optional(),
+        graceMinutes: z.number().int().min(0).max(10080).optional(),
+        agentPrice: z.number().int().min(0).max(1_000_000_000).nullable().optional(),
         sharedUsers: z.number().int().min(1).max(10).optional(),
         maxFreePerCustomer: z.number().int().min(1).nullable().optional(),
       })
@@ -533,12 +564,19 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
     const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const c = await getCustomer(db, req.auth.tenantId, id);
     const subs = await db.query(
-      `select s.id, s.status, s.starts_at as "startsAt", s.expires_at as "expiresAt", s.source, p.name as plan
+      `select s.id, s.status, s.starts_at as "startsAt", s.expires_at as "expiresAt", s.grace_until as "graceUntil",
+              s.source, p.name as plan
          from subscriptions s join plans p on p.id = s.plan_id
         where s.customer_id = $1 and s.tenant_id = $2 order by s.starts_at desc limit 20`,
       [id, req.auth.tenantId],
     );
     return { ...publicCustomer(c), remindersEnabled: c.reminders_enabled, subscriptions: subs.rows };
+  });
+
+  app.get('/v1/customers/:id/usage', { preHandler: guard('customers:read') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    await getCustomer(db, req.auth.tenantId, id);
+    return customerUsage(db, req.auth.tenantId, req.auth.tenantSlug, id);
   });
 
   app.put('/v1/customers/:id/reminders', { preHandler: guard('customers:write') }, async (req) => {
@@ -563,11 +601,35 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
 
   app.post('/v1/customers/:id/reset-password', { preHandler: guard('customers:write') }, async (req) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
-    return db.tx(async (q) => {
+    const out = await db.tx(async (q) => {
       const hotspotPassword = await resetHotspotPassword(q, req.auth.tenantId, id);
       await audit(q, { ...actor(req.auth), action: 'customer.reset_password', entity: 'customer', entityId: id });
       return { hotspotPassword };
     });
+    if (coa.enabled) {
+      await disconnectCustomerSessions(db, req.auth.tenantId, req.auth.tenantSlug, id, coa).catch((err) => {
+        req.log.warn({ err, customerId: id }, 'disconnect request after password reset failed');
+      });
+    }
+    return out;
+  });
+
+  // Ends open sessions straight away when CoA is switched on. Without CoA the customer keeps
+  // using their current session until it re-authenticates or expires.
+  app.post('/v1/customers/:id/disconnect', { preHandler: guard('customers:write') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    await getCustomer(db, req.auth.tenantId, id);
+    const outcome = await disconnectCustomerSessions(db, req.auth.tenantId, req.auth.tenantSlug, id, coa);
+    if (outcome.attempted > 0) {
+      await audit(db, {
+        ...actor(req.auth),
+        action: 'customer.disconnect',
+        entity: 'customer',
+        entityId: id,
+        meta: outcome,
+      });
+    }
+    return outcome;
   });
 
   app.post('/v1/customers/:id/subscriptions', { preHandler: guard('subscriptions:write') }, async (req, reply) => {
@@ -596,11 +658,17 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
 
   app.post('/v1/subscriptions/:id/cancel', { preHandler: guard('subscriptions:write') }, async (req) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
-    return db.tx(async (q) => {
+    const sub = await db.tx(async (q) => {
       const s = await cancelSubscription(q, req.auth.tenantId, id);
       await audit(q, { ...actor(req.auth), action: 'subscription.cancel', entity: 'subscription', entityId: id });
-      return { id: s.id, status: 'cancelled' };
+      return s;
     });
+    if (coa.enabled) {
+      await disconnectCustomerSessions(db, req.auth.tenantId, req.auth.tenantSlug, sub.customer_id, coa).catch((err) => {
+        req.log.warn({ err, customerId: sub.customer_id }, 'disconnect request after cancel failed');
+      });
+    }
+    return { id: sub.id, status: 'cancelled' };
   });
 
   // ---------------------------------------------------------------- vouchers
@@ -610,8 +678,9 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
       .object({ planId: z.string().uuid(), quantity: z.number().int().min(1).max(500), note: z.string().max(200).optional() })
       .parse(req.body);
     const createdBy = req.auth.actorType === 'staff' ? req.auth.actorId : null;
+    const agentId = req.auth.role === 'agent' ? req.auth.actorId : null;
     const out = await db.tx(async (q) => {
-      const b = await createVoucherBatch(q, req.auth.tenantId, body.planId, body.quantity, createdBy, body.note);
+      const b = await createVoucherBatch(q, req.auth.tenantId, body.planId, body.quantity, createdBy, body.note, { agentId });
       await audit(q, {
         ...actor(req.auth),
         action: 'voucher_batch.create',
@@ -679,6 +748,56 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
     });
   });
 
+  // ------------------------------------------------------------ agent wallets
+
+  app.get('/v1/agents', { preHandler: guard('customers:read') }, async (req) => {
+    const [currency, agents] = await Promise.all([
+      defaultCurrency(db, req.auth.tenantId),
+      listAgents(db, req.auth.tenantId),
+    ]);
+    return { currency, agents };
+  });
+
+  app.get('/v1/agents/:id/wallet', { preHandler: guard('customers:read') }, async (req) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    return getWallet(db, req.auth.tenantId, id);
+  });
+
+  // Money an agent pays the operator (positive) or a correction (negative).
+  app.post('/v1/agents/:id/wallet', { preHandler: guard('payments:record') }, async (req, reply) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const body = z
+      .object({
+        amount: z.number().int().min(-MAX_WALLET_ADJUSTMENT).max(MAX_WALLET_ADJUSTMENT),
+        note: z.string().trim().max(200).optional(),
+      })
+      .parse(req.body);
+    const out = await db.tx(async (q) => {
+      const r = await adjustWallet(
+        q,
+        req.auth.tenantId,
+        id,
+        { amount: body.amount, note: body.note },
+        req.auth.actorType === 'staff' ? req.auth.actorId : null,
+      );
+      await audit(q, {
+        ...actor(req.auth),
+        action: 'agent.wallet.adjust',
+        entity: 'agent',
+        entityId: id,
+        meta: { amount: body.amount, note: body.note ?? null, balance: r.balance },
+      });
+      return r;
+    });
+    return reply.status(201).send({ staffId: id, ...out });
+  });
+
+  // An agent's own wallet (the Agents & wallets page uses this for agents).
+  app.get('/v1/agent/wallet', { preHandler: guard('vouchers:write') }, async (req) => {
+    if (req.auth.actorType !== 'staff' || req.auth.role !== 'agent') throw forbidden('Only agents have a wallet');
+    return getWallet(db, req.auth.tenantId, req.auth.actorId);
+  });
+
   // ----------------------------------------------------------------- reports
 
   app.get('/v1/reports/summary', { preHandler: guard('reports:read') }, async (req) => summary(db, req.auth.tenantId));
@@ -694,6 +813,39 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
       revenueDaily(db, req.auth.tenantId, days),
     ]);
     return { currency, days: rows };
+  });
+
+  app.get('/v1/reports/revenue-by-plan', { preHandler: guard('reports:read') }, async (req) => {
+    const { days } = z.object({ days: z.coerce.number().int().min(7).max(90).default(30) }).parse(req.query);
+    const [currency, rows] = await Promise.all([
+      defaultCurrency(db, req.auth.tenantId),
+      revenueByPlan(db, req.auth.tenantId, days),
+    ]);
+    return { currency, rows };
+  });
+
+  app.get('/v1/reports/revenue-by-method', { preHandler: guard('reports:read') }, async (req) => {
+    const { days } = z.object({ days: z.coerce.number().int().min(7).max(90).default(30) }).parse(req.query);
+    const [currency, rows] = await Promise.all([
+      defaultCurrency(db, req.auth.tenantId),
+      revenueByMethod(db, req.auth.tenantId, days),
+    ]);
+    return { currency, rows };
+  });
+
+  // Contains customer phone numbers, so it needs customers:read rather than reports:read.
+  app.get('/v1/reports/payments.csv', { preHandler: guard('customers:read') }, async (req, reply) => {
+    const { days, status } = z
+      .object({
+        days: z.coerce.number().int().min(1).max(365).default(30),
+        status: z.enum(['pending', 'succeeded', 'failed', 'review']).optional(),
+      })
+      .parse(req.query);
+    const rows = await paymentsForExport(db, req.auth.tenantId, days, status ?? null);
+    return reply
+      .header('content-type', 'text/csv; charset=utf-8')
+      .header('content-disposition', `attachment; filename="payments-${req.auth.tenantSlug}-${days}d.csv"`)
+      .send(paymentsCsv(rows));
   });
 
   app.get('/v1/audit', { preHandler: guard('audit:read') }, async (req) => {
@@ -1004,13 +1156,85 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
     const { status } = z.object({ status: z.enum(['pending', 'succeeded', 'failed', 'review']).optional() }).parse(req.query);
     const r = await db.query(
       `select p.id, p.status, p.amount, p.currency, p.provider, p.created_at as "createdAt",
-              p.completed_at as "completedAt", p.raw as "providerResponse", c.phone, pl.name as plan
-         from payments p join customers c on c.id = p.customer_id join plans pl on pl.id = p.plan_id
+              p.completed_at as "completedAt", p.raw as "providerResponse", p.receipt_no as "receiptNo",
+              p.note, s.name as "recordedBy", c.phone, pl.name as plan
+         from payments p
+         join customers c on c.id = p.customer_id
+         join plans pl on pl.id = p.plan_id
+         left join staff s on s.id = p.recorded_by
         where p.tenant_id = $1 and ($2::text is null or p.status = $2)
         order by p.created_at desc limit $3 offset $4`,
       [req.auth.tenantId, status ?? null, limit, offset],
     );
     return { payments: r.rows };
+  });
+
+  // Money staff took themselves (cash at the counter, a bank transfer). Grants the plan at once.
+  app.post('/v1/payments', { preHandler: guard('payments:record') }, async (req, reply) => {
+    const body = z
+      .object({
+        customerId: z.string().uuid(),
+        planId: z.string().uuid(),
+        method: z.enum(MANUAL_PAYMENT_METHODS).default('cash'),
+        note: z.string().trim().max(200).optional(),
+        notify: z.boolean().default(true),
+      })
+      .parse(req.body);
+    const recordedBy = req.auth.actorType === 'staff' ? req.auth.actorId : null;
+    const out = await db.tx(async (q) => {
+      const r = await recordManualPayment(q, req.auth.tenantId, {
+        customerId: body.customerId,
+        planId: body.planId,
+        method: body.method,
+        note: body.note,
+        recordedBy,
+      });
+      await audit(q, {
+        ...actor(req.auth),
+        action: 'payment.manual',
+        entity: 'payment',
+        entityId: r.paymentId,
+        meta: {
+          customerId: body.customerId,
+          planId: body.planId,
+          method: body.method,
+          amount: r.amount,
+          currency: r.currency,
+          receiptNo: r.receiptNo,
+        },
+      });
+      return r;
+    });
+    if (body.notify) {
+      const contact = await db.query<{ phone: string; tenant_name: string }>(
+        `select c.phone, t.name as tenant_name
+           from customers c join tenants t on t.id = c.tenant_id
+          where c.id = $1 and c.tenant_id = $2`,
+        [body.customerId, req.auth.tenantId],
+      );
+      const row = contact.rows[0];
+      if (row) {
+        await opts.sms
+          .send(
+            row.phone,
+            `${row.tenant_name}: payment received ${out.currency} ${new Intl.NumberFormat('en-US').format(out.amount)} for ${out.planName}. Receipt ${out.receiptNo}.`,
+          )
+          .catch((err) => req.log.warn({ err }, 'receipt SMS failed'));
+      }
+    }
+    return reply.status(201).send({
+      id: out.paymentId,
+      status: 'succeeded',
+      receiptNo: out.receiptNo,
+      amount: out.amount,
+      currency: out.currency,
+      subscription: {
+        id: out.subscription.id,
+        status: out.subscription.status,
+        startsAt: out.subscription.starts_at,
+        expiresAt: out.subscription.expires_at,
+      },
+    });
   });
 
   app.get('/v1/service-requests', { preHandler: guard('customers:read') }, async (req) => {
@@ -1200,15 +1424,18 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
     const t = await portalTenant(slugParam.parse(req.params).slug);
     const c = await portalCustomer(req, t.id);
     const subs = await db.query(
-      `select s.id, s.status, s.starts_at as "startsAt", s.expires_at as "expiresAt", p.name as plan
+      `select s.id, s.status, s.starts_at as "startsAt", s.expires_at as "expiresAt",
+              s.grace_until as "graceUntil", p.name as plan
          from subscriptions s join plans p on p.id = s.plan_id
-        where s.customer_id = $1 and s.status in ('active', 'queued') order by s.starts_at`,
+        where s.customer_id = $1 and s.status in ('active', 'queued', 'grace')
+        order by s.starts_at`,
       [c.id],
     );
     const activeVoucher = await db.query<{ code: string }>(
       `select v.code from subscriptions s
          join vouchers v on v.id = s.voucher_id
-        where s.customer_id = $1 and s.status = 'active' and v.payment_id is not null
+        where s.customer_id = $1 and s.status in ('active', 'grace') and v.payment_id is not null
+        order by case when s.status = 'active' then 0 else 1 end
         limit 1`,
       [c.id],
     );
@@ -1221,6 +1448,27 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
       reminders: c.reminders_enabled,
       subscriptions: subs.rows,
     };
+  });
+
+  app.get('/portal/:slug/me/payments', { config: portalLimit(60) }, async (req) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const c = await portalCustomer(req, t.id);
+    const r = await db.query(
+      `select p.id, p.receipt_no as "receiptNo", pl.name as plan, p.amount, p.currency,
+              p.provider as method, p.status, coalesce(p.completed_at, p.created_at) as "paidAt"
+         from payments p join plans pl on pl.id = p.plan_id
+        where p.customer_id = $1 and p.tenant_id = $2 and p.status = 'succeeded'
+        order by coalesce(p.completed_at, p.created_at) desc
+        limit 20`,
+      [c.id, t.id],
+    );
+    return { payments: r.rows };
+  });
+
+  app.get('/portal/:slug/me/usage', { config: portalLimit(60) }, async (req) => {
+    const t = await portalTenant(slugParam.parse(req.params).slug);
+    const c = await portalCustomer(req, t.id);
+    return customerUsage(db, t.id, t.slug, c.id);
   });
 
   app.post('/portal/:slug/preferences', { config: portalLimit(30) }, async (req) => {

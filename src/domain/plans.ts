@@ -1,5 +1,5 @@
 import type { Queryable } from '../db.js';
-import { conflict, notFound } from './errors.js';
+import { badRequest, conflict, notFound } from './errors.js';
 
 export interface PlanInput {
   name: string;
@@ -9,6 +9,25 @@ export interface PlanInput {
   dataCapMb?: number | null;
   sharedUsers?: number;
   maxFreePerCustomer?: number | null;
+  graceMinutes?: number;
+  throttleRate?: string | null;
+  agentPrice?: number | null;
+}
+
+/** The router's own counter is 32-bit (about 4 GB), so larger limits need the app to count them. */
+export const ROUTER_DATA_CAP_MAX_MB = 4000;
+
+function assertCapRule(dataCapMb: number | null, throttleRate: string | null): void {
+  if (dataCapMb != null && dataCapMb > ROUTER_DATA_CAP_MAX_MB && !throttleRate) {
+    throw badRequest('throttle_required', 'Data limits above 4000 MB need a slower speed to use after the limit');
+  }
+}
+
+/** An agent cannot pay more per voucher than the customer price, or they would lose money. */
+function assertAgentPriceRule(price: number, agentPrice: number | null): void {
+  if (agentPrice != null && agentPrice > price) {
+    throw badRequest('agent_price_too_high', 'The agent price cannot be more than the plan price');
+  }
 }
 
 const toApi = (p: any) => ({
@@ -19,6 +38,9 @@ const toApi = (p: any) => ({
   durationMinutes: p.duration_minutes,
   rateLimit: p.rate_limit,
   dataCapMb: p.data_cap_mb,
+  throttleRate: p.throttle_rate,
+  graceMinutes: p.grace_minutes,
+  agentPrice: p.agent_price,
   sharedUsers: p.shared_users,
   maxFreePerCustomer: p.max_free_per_customer,
   accountRequired: p.price > 0 && p.duration_minutes >= 30 * 24 * 60,
@@ -27,10 +49,13 @@ const toApi = (p: any) => ({
 });
 
 export async function createPlan(q: Queryable, tenantId: string, i: PlanInput) {
+  assertCapRule(i.dataCapMb ?? null, i.throttleRate ?? null);
+  assertAgentPriceRule(i.price, i.agentPrice ?? null);
   try {
     const r = await q.query(
-      `insert into plans (tenant_id, name, price, duration_minutes, rate_limit, data_cap_mb, shared_users, max_free_per_customer)
-       values ($1, $2, $3, $4, $5, $6, $7, $8) returning *`,
+      `insert into plans (tenant_id, name, price, duration_minutes, rate_limit, data_cap_mb, shared_users,
+                          max_free_per_customer, grace_minutes, throttle_rate, agent_price)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning *`,
       [
         tenantId,
         i.name,
@@ -40,6 +65,9 @@ export async function createPlan(q: Queryable, tenantId: string, i: PlanInput) {
         i.dataCapMb ?? null,
         i.sharedUsers ?? 1,
         i.price === 0 ? (i.maxFreePerCustomer ?? null) : null,
+        i.graceMinutes ?? 0,
+        i.throttleRate ?? null,
+        i.agentPrice ?? null,
       ],
     );
     return toApi(r.rows[0]);
@@ -66,6 +94,9 @@ export interface PlanPatch {
   dataCapMb?: number | null;
   sharedUsers?: number;
   maxFreePerCustomer?: number | null;
+  graceMinutes?: number;
+  throttleRate?: string | null;
+  agentPrice?: number | null;
 }
 
 export async function updatePlan(q: Queryable, tenantId: string, id: string, patch: PlanPatch) {
@@ -80,11 +111,17 @@ export async function updatePlan(q: Queryable, tenantId: string, id: string, pat
         ? p.max_free_per_customer
         : patch.maxFreePerCustomer
       : null;
+  const dataCapMb = patch.dataCapMb === undefined ? p.data_cap_mb : patch.dataCapMb;
+  const throttleRate = patch.throttleRate === undefined ? p.throttle_rate : patch.throttleRate;
+  const agentPrice = patch.agentPrice === undefined ? p.agent_price : patch.agentPrice;
+  assertCapRule(dataCapMb, throttleRate);
+  assertAgentPriceRule(price, agentPrice);
   try {
     const r = await q.query(
       `update plans
           set name = $3, price = $4, active = $5, rate_limit = $6,
-              duration_minutes = $7, data_cap_mb = $8, shared_users = $9, max_free_per_customer = $10
+              duration_minutes = $7, data_cap_mb = $8, shared_users = $9, max_free_per_customer = $10,
+              grace_minutes = $11, throttle_rate = $12, agent_price = $13
         where id = $1 and tenant_id = $2 returning *`,
       [
         id,
@@ -94,9 +131,12 @@ export async function updatePlan(q: Queryable, tenantId: string, id: string, pat
         patch.active ?? p.active,
         patch.rateLimit === undefined ? p.rate_limit : patch.rateLimit,
         patch.durationMinutes ?? p.duration_minutes,
-        patch.dataCapMb === undefined ? p.data_cap_mb : patch.dataCapMb,
+        dataCapMb,
         patch.sharedUsers ?? p.shared_users,
         maxFree,
+        patch.graceMinutes ?? p.grace_minutes,
+        throttleRate,
+        agentPrice,
       ],
     );
     return toApi(r.rows[0]);

@@ -50,7 +50,7 @@ export function ServiceRequests() {
       <div className="page-head">
         <div>
           <span className="eyebrow">FIBER &amp; INSTALLATIONS</span>
-          <h1>Installation requests</h1>
+          <h1>Install requests</h1>
           <p className="page-subtitle">People who asked for a fiber installation from your hotspot page.</p>
         </div>
       </div>
@@ -65,7 +65,7 @@ export function ServiceRequests() {
         <Async state={list}>
           {(d) =>
             d.requests.length === 0 ? (
-              <Empty title="No installation requests here">
+              <Empty title="No install requests here">
                 Requests from your customer page appear here with the person&apos;s phone, location and notes.
               </Empty>
             ) : (

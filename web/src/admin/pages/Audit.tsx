@@ -52,11 +52,17 @@ const ACTION_LABELS: Record<string, string> = {
   'settings.payments.delete': 'Payment settings removed',
   'settings.reminders.update': 'Reminder settings saved',
   'payment.needs_review': 'Payment held for checking',
+  'payment.manual': 'Payment recorded',
   'payment.resolve.approve': 'Payment approved',
   'payment.resolve.reject': 'Payment rejected',
   'payment.check_failed': 'Payment check failed',
   'payment.guest_sms_gave_up': 'Voucher SMS given up',
   'reminder.gave_up': 'Reminder SMS given up',
+  'subscription.throttled': 'Data limit reached, speed lowered',
+  'customer.disconnect': 'Customer disconnected',
+  'agent.wallet.adjust': 'Agent wallet changed',
+  'service_request.create': 'Install request received',
+  'service_request.status': 'Install request updated',
 };
 
 export function Audit() {
@@ -91,7 +97,9 @@ export function Audit() {
           {(d) => {
             const all = [...d.entries, ...more];
             return all.length === 0 ? (
-              <Empty title="Nothing recorded yet" />
+              <Empty title="Nothing recorded yet">
+                Changes made in the dashboard, by API keys and by the system appear here, newest first.
+              </Empty>
             ) : (
               <>
                 <div className="table-wrap">

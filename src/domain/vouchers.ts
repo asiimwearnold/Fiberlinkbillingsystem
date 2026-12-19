@@ -1,9 +1,15 @@
 import type { Queryable } from '../db.js';
+import { walletBalance } from './agents.js';
 import { badRequest, conflict, notFound } from './errors.js';
 import { findOrCreateCustomer } from './customers.js';
 import { activatePlan } from './subscriptions.js';
 import { normalizePhone, randomVoucherCode } from './util.js';
 
+/**
+ * Creates a batch of vouchers. When an agent creates the batch and the plan has an agent price,
+ * the batch is charged to that agent's wallet (and fails when the wallet cannot cover it).
+ * Without an agent price nothing is charged, which is how agents worked before wallets existed.
+ */
 export async function createVoucherBatch(
   q: Queryable,
   tenantId: string,
@@ -11,17 +17,45 @@ export async function createVoucherBatch(
   quantity: number,
   createdBy: string | null,
   note?: string,
+  opts: { agentId?: string | null } = {},
 ) {
-  const plan = await q.query<{ active: boolean }>('select active from plans where id = $1 and tenant_id = $2', [
-    planId,
-    tenantId,
-  ]);
+  const plan = await q.query<{ active: boolean; name: string; currency: string; agent_price: number | null }>(
+    'select active, name, currency, agent_price from plans where id = $1 and tenant_id = $2',
+    [planId, tenantId],
+  );
   if (!plan.rows[0]) throw notFound('Plan');
   if (!plan.rows[0].active) throw badRequest('plan_inactive', 'This plan is not available');
+  const p = plan.rows[0];
+
+  let unitCost: number | null = null;
+  let totalCost = 0;
+  let walletAfter: number | undefined;
+  if (opts.agentId) {
+    unitCost = p.agent_price ?? null;
+    if (unitCost != null) {
+      totalCost = unitCost * quantity;
+      // Lock the agent row first so two batches at once cannot spend the same balance.
+      const locked = await q.query(`select id from staff where id = $1 and tenant_id = $2 and role = 'agent' for update`, [
+        opts.agentId,
+        tenantId,
+      ]);
+      if (locked.rowCount === 0) throw notFound('Agent');
+      if (totalCost > 0) {
+        const balance = await walletBalance(q, tenantId, opts.agentId);
+        if (balance < totalCost) {
+          throw conflict(
+            'insufficient_balance',
+            `Not enough wallet balance for this batch. It costs ${p.currency} ${totalCost} and the wallet has ${p.currency} ${balance}.`,
+          );
+        }
+      }
+    }
+  }
 
   const batch = await q.query<{ id: string }>(
-    `insert into voucher_batches (tenant_id, plan_id, created_by, note, quantity) values ($1, $2, $3, $4, $5) returning id`,
-    [tenantId, planId, createdBy, note ?? null, quantity],
+    `insert into voucher_batches (tenant_id, plan_id, created_by, note, quantity, unit_cost)
+     values ($1, $2, $3, $4, $5, $6) returning id`,
+    [tenantId, planId, createdBy, note ?? null, quantity, unitCost],
   );
   const batchId = batch.rows[0]!.id;
 
@@ -39,7 +73,21 @@ export async function createVoucherBatch(
     for (const row of r.rows) codes.push(row.code);
   }
   if (codes.length < quantity) throw new Error('Could not generate enough unique voucher codes');
-  return { batchId, codes };
+
+  if (opts.agentId && totalCost > 0) {
+    await q.query(
+      `insert into agent_wallet_entries (tenant_id, staff_id, kind, amount, note, batch_id, created_by)
+       values ($1, $2, 'voucher_batch', $3, $4, $5, $6)`,
+      [tenantId, opts.agentId, -totalCost, `${quantity} x ${p.name}`, batchId, opts.agentId],
+    );
+  }
+  if (opts.agentId && unitCost != null) walletAfter = await walletBalance(q, tenantId, opts.agentId);
+  return {
+    batchId,
+    codes,
+    ...(unitCost != null ? { unitCost, totalCost } : {}),
+    ...(walletAfter !== undefined ? { walletBalance: walletAfter } : {}),
+  };
 }
 
 /** Cancels an unused voucher from a batch. Payment-issued vouchers are left alone. */
@@ -50,8 +98,15 @@ export async function voidVoucher(
   opts: { ownBatchOf?: string | null } = {},
 ): Promise<{ code: string }> {
   const code = codeInput.trim().toUpperCase();
-  const r = await q.query<{ id: string; status: string; payment_id: string | null; created_by: string | null }>(
-    `select v.id, v.status, v.payment_id, b.created_by
+  const r = await q.query<{
+    id: string;
+    status: string;
+    payment_id: string | null;
+    created_by: string | null;
+    unit_cost: number | null;
+    batch_id: string | null;
+  }>(
+    `select v.id, v.status, v.payment_id, b.created_by, b.unit_cost, b.id as batch_id
        from vouchers v left join voucher_batches b on b.id = v.batch_id
       where v.code = $1 and v.tenant_id = $2
       for update of v`,
@@ -67,6 +122,20 @@ export async function voidVoucher(
     throw conflict('voucher_not_unused', 'Only an unused voucher can be cancelled');
   }
   await q.query(`update vouchers set status = 'void' where id = $1`, [voucher.id]);
+  // A cancelled voucher from an agent batch goes back to the agent's wallet.
+  if (voucher.unit_cost != null && voucher.unit_cost > 0 && voucher.created_by) {
+    const agent = await q.query(`select id from staff where id = $1 and tenant_id = $2 and role = 'agent'`, [
+      voucher.created_by,
+      tenantId,
+    ]);
+    if (agent.rowCount) {
+      await q.query(
+        `insert into agent_wallet_entries (tenant_id, staff_id, kind, amount, note, batch_id, created_by)
+         values ($1, $2, 'adjustment', $3, $4, $5, $6)`,
+        [tenantId, voucher.created_by, voucher.unit_cost, `Voucher ${code} cancelled`, voucher.batch_id, voucher.created_by],
+      );
+    }
+  }
   return { code };
 }
 

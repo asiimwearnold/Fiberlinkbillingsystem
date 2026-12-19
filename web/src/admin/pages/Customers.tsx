@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { errorMessage } from '../../shared/api';
-import { displayPhone, formatDateTime } from '../../shared/format';
+import { dataLabel, displayPhone, formatBytes, formatDateTime, formatMoney } from '../../shared/format';
 import { Async, Badge, Button, Card, CheckField, ConfirmButton, CopyButton, Empty, Modal, SelectField, Spinner, TextField, useAsync, useDebounced, useToast } from '../../shared/ui';
 import { useAuth } from '../auth';
 
@@ -20,16 +20,26 @@ interface Detail {
   accountId: string | null;
   remindersEnabled: boolean;
   createdAt: string;
-  subscriptions: Array<{ id: string; status: string; startsAt: string; expiresAt: string; source: string; plan: string }>;
+  subscriptions: Array<{
+    id: string;
+    status: string;
+    startsAt: string;
+    expiresAt: string;
+    graceUntil: string | null;
+    source: string;
+    plan: string;
+  }>;
 }
 interface Plan {
   id: string;
   name: string;
   price: number;
+  currency: string;
   active: boolean;
 }
 
-const statusTone = (s: string) => (s === 'active' ? 'good' : s === 'queued' ? 'info' : s === 'cancelled' ? 'bad' : 'neutral');
+const statusTone = (s: string) =>
+  s === 'active' ? 'good' : s === 'queued' ? 'info' : s === 'grace' ? 'warn' : s === 'cancelled' ? 'bad' : 'neutral';
 
 export function Customers() {
   const { api, can } = useAuth();
@@ -232,6 +242,14 @@ function CustomerDetail({ id, onClose }: { id: string; onClose: () => void }) {
 
             {can('customers:write') ? <AccountIdEditor key={c.accountId ?? ''} id={id} accountId={c.accountId} onSaved={detail.reload} /> : null}
 
+            {can('payments:record') ? (
+              <RecordPayment id={id} plans={plans.data ? plans.data.plans : null} onRecorded={detail.reload} />
+            ) : null}
+
+            <UsageCard id={id} />
+
+            {can('customers:write') ? <DisconnectNow id={id} /> : null}
+
             {can('subscriptions:write') ? (
               <Card title="Give a plan">
                 {plans.data === null ? (
@@ -281,7 +299,12 @@ function CustomerDetail({ id, onClose }: { id: string; onClose: () => void }) {
                             <Badge tone={statusTone(s.status)}>{s.status}</Badge>
                           </td>
                           <td>{formatDateTime(s.startsAt)}</td>
-                          <td>{formatDateTime(s.expiresAt)}</td>
+                          <td>
+                            {formatDateTime(s.expiresAt)}
+                            {s.status === 'grace' && s.graceUntil ? (
+                              <div className="field-hint">Slow WiFi until {formatDateTime(s.graceUntil)}</div>
+                            ) : null}
+                          </td>
                           <td className="num">
                             {can('subscriptions:write') && (s.status === 'active' || s.status === 'queued') ? (
                               <ConfirmButton small label="Cancel" confirmLabel="Yes, cancel it" onConfirm={() => run(() => api.post(`/v1/subscriptions/${s.id}/cancel`), 'Plan cancelled')} />
@@ -327,6 +350,54 @@ function CustomerDetail({ id, onClose }: { id: string; onClose: () => void }) {
         )}
       </Async>
     </Modal>
+  );
+}
+
+interface CoaOutcome {
+  attempted: number;
+  acknowledged: number;
+  failed: number;
+  skipped: 'disabled' | 'no_sessions' | null;
+}
+
+/** Cuts the customer's live WiFi sessions now (needs RADIUS CoA switched on in the server). */
+function DisconnectNow({ id }: { id: string }) {
+  const { api } = useAuth();
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+
+  async function disconnect() {
+    setBusy(true);
+    try {
+      const r = await api.post<CoaOutcome>(`/v1/customers/${id}/disconnect`);
+      if (r.skipped === 'disabled') {
+        toast('Instant disconnect is off on this server (set RADIUS_COA_ENABLED=true to use it)', 'bad');
+      } else if (r.attempted === 0) {
+        toast('No open session to disconnect');
+      } else if (r.acknowledged > 0 && r.failed === 0) {
+        toast(`Disconnected ${r.acknowledged} session${r.acknowledged === 1 ? '' : 's'}`);
+      } else if (r.acknowledged > 0) {
+        toast(`Disconnected ${r.acknowledged}, but ${r.failed} session${r.failed === 1 ? '' : 's'} did not answer`, 'bad');
+      } else {
+        toast('The router did not answer the disconnect request', 'bad');
+      }
+    } catch (err) {
+      toast(errorMessage(err), 'bad');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card title="Disconnect now">
+      <Button variant="secondary" loading={busy} onClick={disconnect}>
+        Disconnect WiFi now
+      </Button>
+      <p className="field-hint" style={{ marginTop: 8 }}>
+        Cuts this customer&apos;s live sessions straight away. Needs instant disconnect (RADIUS CoA) switched on for the
+        server; otherwise they stay connected until their session ends.
+      </p>
+    </Card>
   );
 }
 
@@ -390,6 +461,136 @@ function AccountIdEditor({ id, accountId, onSaved }: { id: string; accountId: st
           Save account ID
         </Button>
       </form>
+    </Card>
+  );
+}
+
+/** Records money taken at the counter (cash or another method) and gives the plan straight away. */
+function RecordPayment({ id, plans, onRecorded }: { id: string; plans: Plan[] | null; onRecorded: () => void }) {
+  const { api } = useAuth();
+  const toast = useToast();
+  const paidPlans = (plans ?? []).filter((p) => p.price > 0);
+  const [planId, setPlanId] = useState('');
+  const [method, setMethod] = useState<'cash' | 'manual'>('cash');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const r = await api.post<{ receiptNo: string }>('/v1/payments', {
+        customerId: id,
+        planId,
+        method,
+        ...(note.trim() ? { note: note.trim() } : {}),
+      });
+      toast(`Payment recorded. Receipt ${r.receiptNo}`);
+      setPlanId('');
+      setNote('');
+      onRecorded();
+    } catch (err) {
+      toast(errorMessage(err), 'bad');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card title="Record a payment">
+      {plans === null ? (
+        <Spinner />
+      ) : paidPlans.length === 0 ? (
+        <p className="muted">Create a paid plan first. This records the plan price as received.</p>
+      ) : (
+        <form onSubmit={submit}>
+          <SelectField
+            label="Plan paid for"
+            value={planId}
+            onChange={(e) => setPlanId(e.target.value)}
+            hint="The plan starts now, or when the current plan ends."
+          >
+            <option value="">Choose a plan</option>
+            {paidPlans.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} — {formatMoney(p.price, p.currency)}
+              </option>
+            ))}
+          </SelectField>
+          <SelectField label="How it was paid" value={method} onChange={(e) => setMethod(e.target.value as 'cash' | 'manual')}>
+            <option value="cash">Cash</option>
+            <option value="manual">Other (bank or another mobile money number)</option>
+          </SelectField>
+          <TextField
+            label="Note (optional)"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            maxLength={200}
+            hint="For example: receipt book no. 14, or paid by Alice."
+          />
+          <Button type="submit" loading={busy} disabled={!planId}>
+            Record payment
+          </Button>
+        </form>
+      )}
+    </Card>
+  );
+}
+
+interface UsageInfo {
+  state: 'setup_required' | 'schema_incomplete' | 'ready';
+  plan: { name: string; dataCapMb: number | null } | null;
+  usedBytes: number;
+  usedBytes30d: number;
+  limitBytes: number | null;
+  openSession: { startedAt: string; lastSeen: string; framedIp: string | null; device: string | null } | null;
+  lastSeen: string | null;
+}
+
+/** How much data this customer has used, read from FreeRADIUS accounting. */
+function UsageCard({ id }: { id: string }) {
+  const { api } = useAuth();
+  const usage = useAsync(() => api.get<UsageInfo>(`/v1/customers/${id}/usage`), [id]);
+  return (
+    <Card title="Usage">
+      <Async state={usage}>
+        {(u) =>
+          u.state === 'setup_required' ? (
+            <p className="muted">Usage appears here once FreeRADIUS accounting is connected.</p>
+          ) : u.state === 'schema_incomplete' ? (
+            <p className="muted">FreeRADIUS accounting is missing some columns. Check the Traffic page for details.</p>
+          ) : (
+            <>
+              <div className="activity-stats">
+                <div>
+                  <span className="stat-label">{u.plan ? 'Used this plan' : 'Used · 30 days'}</span>
+                  <strong>{formatBytes(u.plan ? u.usedBytes : u.usedBytes30d)}</strong>
+                </div>
+                <div>
+                  <span className="stat-label">Plan limit</span>
+                  <strong>{u.plan ? dataLabel(u.plan.dataCapMb) : '—'}</strong>
+                </div>
+                <div>
+                  <span className="stat-label">Last report</span>
+                  <strong>{u.lastSeen ? formatDateTime(u.lastSeen) : '—'}</strong>
+                </div>
+              </div>
+              {u.openSession ? (
+                <p className="field-hint" style={{ marginTop: 8 }}>
+                  Connected now
+                  {u.openSession.framedIp ? ` · IP ${u.openSession.framedIp}` : ''}
+                  {u.openSession.device ? ` · device ${u.openSession.device}` : ''} · since{' '}
+                  {formatDateTime(u.openSession.startedAt)}
+                </p>
+              ) : (
+                <p className="field-hint" style={{ marginTop: 8 }}>
+                  Not connected now. Updated when the router sends usage reports.
+                </p>
+              )}
+            </>
+          )
+        }
+      </Async>
     </Card>
   );
 }

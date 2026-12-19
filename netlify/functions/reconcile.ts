@@ -1,6 +1,7 @@
 import { loadConfig } from '../../dist/config.js';
 import { createPgDb } from '../../dist/db.js';
 import { cleanupExpiredData } from '../../dist/domain/cleanup.js';
+import { enforceDataCaps } from '../../dist/domain/fup.js';
 import { reconcilePendingPayments } from '../../dist/domain/reconcile.js';
 import { sendExpiryReminders } from '../../dist/domain/reminders.js';
 import { parseSecretsKey } from '../../dist/domain/secrets.js';
@@ -21,11 +22,12 @@ export async function handler() {
       : new ConsoleSmsSender();
 
   try {
-    const subscriptions = await advanceSubscriptions(db);
+    const subscriptions = await advanceSubscriptions(db, new Date(), { coa: config.coa });
+    const dataCaps = await enforceDataCaps(db, { coa: config.coa });
     const payments = await reconcilePendingPayments(db, { secretsKey: parseSecretsKey(config.secretsKey), sms });
     const reminders = await sendExpiryReminders(db, sms, { publicBaseUrl: config.publicBaseUrl });
     const cleanup = await cleanupExpiredData(db);
-    console.log({ subscriptions, payments, reminders, cleanup }, 'scheduled maintenance completed');
+    console.log({ subscriptions, dataCaps, payments, reminders, cleanup }, 'scheduled maintenance completed');
     return { statusCode: 200, body: 'Maintenance completed' };
   } finally {
     await db.close();

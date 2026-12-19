@@ -6,6 +6,9 @@ export const radiusRealm = (tenantSlug: string) => `${tenantSlug}.wifi`;
 export const radiusUsername = (tenantSlug: string, phone: string) => `${phone}@${radiusRealm(tenantSlug)}`;
 export const radiusVoucherUsername = (tenantSlug: string, code: string) => `${code}@${radiusRealm(tenantSlug)}`;
 
+/** Speed a customer drops to during the grace window after their plan ends. */
+export const GRACE_RATE_LIMIT = '256k/256k';
+
 export interface RadiusAccess {
   username: string;
   password: string;
@@ -14,6 +17,11 @@ export interface RadiusAccess {
   rateLimit: string | null;
   dataCapMb: number | null;
   sharedUsers: number;
+  /**
+   * Paid seconds in this plan. FreeRADIUS counts time used and sends Session-Timeout with what
+   * is left, so a session cannot outlive the plan. Null during a grace window.
+   */
+  sessionCapSeconds: number | null;
 }
 
 /** Replaces everything FreeRADIUS knows about this user with the given access. */
@@ -26,6 +34,7 @@ export async function writeRadiusAccess(q: Queryable, a: RadiusAccess): Promise<
     ['Simultaneous-Use', String(a.sharedUsers)],
   ];
   if (a.dataCapMb) check.push(['Billing-Data-Cap', String(a.dataCapMb * 1024 * 1024)]);
+  if (a.sessionCapSeconds != null) check.push(['Billing-Session-Cap', String(a.sessionCapSeconds)]);
   for (const [attribute, value] of check) {
     await q.query(`insert into radcheck (username, attribute, op, value) values ($1, $2, ':=', $3)`, [
       a.username,

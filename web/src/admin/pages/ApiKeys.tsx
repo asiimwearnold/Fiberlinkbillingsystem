@@ -23,6 +23,7 @@ const SCOPES: Array<[string, string]> = [
   ['vouchers:read', 'See vouchers'],
   ['vouchers:write', 'Create and redeem vouchers'],
   ['reports:read', 'See totals and reports'],
+  ['traffic:read', 'See traffic and router activity'],
   ['audit:read', 'See the activity log'],
 ];
 
@@ -46,7 +47,9 @@ export function ApiKeys() {
         <Async state={list}>
           {(d) =>
             d.keys.length === 0 ? (
-              <Empty title="No keys yet" />
+              <Empty title="No keys yet">
+                Create a key to let other software use this system. Give each key only the permissions it needs.
+              </Empty>
             ) : (
               <div className="table-wrap">
                 <table>

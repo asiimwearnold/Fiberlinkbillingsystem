@@ -246,4 +246,13 @@ describe('hotspot self-service extras', () => {
     );
     expect(rows.rows).toEqual([{ phone: '256772600045', location: 'Bakuli, near the market' }]);
   });
+
+  it('does not offer a day voucher shortcut when no day-to-day plans are on sale', async () => {
+    const o = await operator('p-monthly');
+    await o.api.post('/v1/plans', { name: 'Monthly', price: 30000, durationMinutes: 43200 });
+    open(o.slug);
+    expect(await screen.findByText('Monthly')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'See day-to-day plans' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Get started/ })).toBeInTheDocument();
+  });
 });

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { ApiError, createApi, type Api } from '../shared/api';
-import { dataLabel, displayPhone, formatDateTime, formatDuration, formatMoney, speedLabel, timeLeft } from '../shared/format';
+import { dataLabel, displayPhone, formatBytes, formatDateTime, formatDuration, formatMoney, speedLabel, timeLeft } from '../shared/format';
 import { Button, Card, CheckField, CopyButton, ErrorNote, Modal, SelectField, Spinner, TextField, ToastProvider, useAsync, useToast } from '../shared/ui';
 import { customerMessage } from './messages';
 
@@ -27,7 +27,23 @@ interface Me {
   name: string | null;
   hotspot: { username: string; password: string };
   reminders?: boolean;
-  subscriptions: Array<{ id: string; status: string; startsAt: string; expiresAt: string; plan: string }>;
+  subscriptions: Array<{ id: string; status: string; startsAt: string; expiresAt: string; graceUntil?: string | null; plan: string }>;
+}
+interface PaymentHistoryRow {
+  id: string;
+  receiptNo: string | null;
+  plan: string;
+  amount: number;
+  currency: string;
+  paidAt: string;
+}
+interface UsageInfo {
+  state: 'setup_required' | 'schema_incomplete' | 'ready';
+  plan: { name: string; dataCapMb: number | null } | null;
+  usedBytes: number;
+  usedBytes30d: number;
+  openSession: { startedAt: string } | null;
+  lastSeen: string | null;
 }
 
 const tokenKey = (slug: string) => `portal_token:${slug}`;
@@ -267,22 +283,24 @@ function Guest({
                 </p>
                 <Button onClick={() => setSigningIn(true)}>Get started with my phone (SMS code)</Button>
               </div>
-              <div className="choice">
-                <h3>Buy a day voucher</h3>
-                <p className="muted">No account needed. Pay with Mobile Money and get a voucher code by SMS.</p>
-                <Button
-                  variant="secondary"
-                  onClick={() => document.getElementById('day-plans')?.scrollIntoView?.({ behavior: 'smooth' })}
-                >
-                  See day-to-day plans
-                </Button>
-              </div>
+              {dayPlans.length > 0 ? (
+                <div className="choice">
+                  <h3>Buy a day voucher</h3>
+                  <p className="muted">No account needed. Pay with Mobile Money and get a voucher code by SMS.</p>
+                  <Button
+                    variant="secondary"
+                    onClick={() => document.getElementById('day-plans')?.scrollIntoView?.({ behavior: 'smooth' })}
+                  >
+                    See day-to-day plans
+                  </Button>
+                </div>
+              ) : null}
             </div>
           </Card>
           {methods.error ? (
             <div className="note note-bad" role="alert">
               <span>Could not load payment options. Please refresh and try again.</span>
-              <Button variant="secondary" className="btn-small" onClick={methods.reload}>
+              <Button variant="secondary" onClick={methods.reload}>
                 Try again
               </Button>
             </div>
@@ -803,6 +821,8 @@ function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string;
   const toast = useToast();
   const me = useAsync(() => api.get<Me>(`/portal/${slug}/me`), []);
   const methods = useAsync(() => api.get<{ providers: PaymentMethod[] }>(`/portal/${slug}/payment-methods`), [slug]);
+  const history = useAsync(() => api.get<{ payments: PaymentHistoryRow[] }>(`/portal/${slug}/me/payments`), []);
+  const usage = useAsync(() => api.get<UsageInfo>(`/portal/${slug}/me/usage`), []);
   const [now, setNow] = useState(() => new Date());
   const [confirming, setConfirming] = useState<PlanInfo | null>(null);
   const [accountPlan, setAccountPlan] = useState<PlanInfo | null>(null);
@@ -892,6 +912,7 @@ function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string;
   if (me.data === null) return <Spinner />;
   const d = me.data;
   const current = d.subscriptions.filter((s) => s.status === 'active');
+  const grace = d.subscriptions.filter((s) => s.status === 'grace');
   const queued = d.subscriptions.filter((s) => s.status === 'queued');
 
   return (
@@ -917,20 +938,30 @@ function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string;
       </Card>
 
       <Card title="Your plan">
-        {current.length === 0 ? (
+        {current.length === 0 && grace.length === 0 ? (
           <p>You do not have a plan running. Choose one below to get online.</p>
-        ) : (
-          current.map((s) => (
-            <div key={s.id}>
-              <p>
-                <strong>{s.plan}</strong>
-              </p>
-              <p className="muted">
-                {timeLeft(s.expiresAt, now)} · ends {formatDateTime(s.expiresAt)}
-              </p>
-            </div>
-          ))
-        )}
+        ) : null}
+        {grace.map((s) => (
+          <div key={s.id}>
+            <p>
+              <strong>{s.plan}</strong>
+            </p>
+            <p className="muted">
+              Your plan ended {formatDateTime(s.expiresAt)}. Slow WiFi stays on
+              {s.graceUntil ? ` until ${formatDateTime(s.graceUntil)}` : ''} — buy a plan below to get full speed again.
+            </p>
+          </div>
+        ))}
+        {current.map((s) => (
+          <div key={s.id}>
+            <p>
+              <strong>{s.plan}</strong>
+            </p>
+            <p className="muted">
+              {timeLeft(s.expiresAt, now)} · ends {formatDateTime(s.expiresAt)}
+            </p>
+          </div>
+        ))}
         {queued.length > 0 ? (
           <p className="muted" style={{ marginTop: 10 }}>
             Next: {queued.map((s) => `${s.plan} (starts ${formatDateTime(s.startsAt)})`).join(', ')}
@@ -938,12 +969,28 @@ function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string;
         ) : null}
       </Card>
 
+      {usage.data && usage.data.state === 'ready' && usage.data.plan ? (
+        <Card title="Your usage">
+          <p>
+            <strong>{formatBytes(usage.data.usedBytes)}</strong>{' '}
+            {usage.data.plan.dataCapMb ? `of ${dataLabel(usage.data.plan.dataCapMb)} used on this plan` : 'used on this plan'}
+          </p>
+          <p className="muted">
+            {usage.data.openSession
+              ? `Connected now since ${formatDateTime(usage.data.openSession.startedAt)}`
+              : usage.data.lastSeen
+                ? `Last connected ${formatDateTime(usage.data.lastSeen)}`
+                : 'No connection recorded yet.'}
+          </p>
+        </Card>
+      ) : null}
+
       <Card title="Choose a plan">
         {plans.length === 0 ? <p className="muted">No plans are on sale right now.</p> : null}
         {methods.error ? (
           <div className="note note-bad" role="alert">
             <span>Could not load payment options. Please refresh and try again.</span>
-            <Button variant="secondary" className="btn-small" onClick={methods.reload}>
+            <Button variant="secondary" onClick={methods.reload}>
               Try again
             </Button>
           </div>
@@ -974,6 +1021,34 @@ function Home({ slug, api, plans, operator, onSignOut, pollMs }: { slug: string;
           </Button>
         </form>
       </Card>
+
+      {history.data && history.data.payments.length > 0 ? (
+        <Card title="Payment history">
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>When</th>
+                  <th>Plan</th>
+                  <th className="num">Paid</th>
+                </tr>
+              </thead>
+              <tbody>
+                {history.data.payments.map((p) => (
+                  <tr key={p.id}>
+                    <td>{formatDateTime(p.paidAt)}</td>
+                    <td>
+                      {p.plan}
+                      {p.receiptNo ? <div className="field-hint">Receipt {p.receiptNo}</div> : null}
+                    </td>
+                    <td className="num">{formatMoney(p.amount, p.currency)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      ) : null}
 
       <ReminderToggle slug={slug} api={api} initial={d.reminders ?? true} />
 

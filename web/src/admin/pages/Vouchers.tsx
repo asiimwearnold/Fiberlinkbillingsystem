@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { errorMessage } from '../../shared/api';
-import { formatDateTime } from '../../shared/format';
+import { formatDateTime, formatMoney } from '../../shared/format';
+import { Link } from '../../shared/router';
 import { Async, Badge, Button, Card, ConfirmButton, CopyButton, Empty, Modal, SelectField, TextField, useAsync, useToast } from '../../shared/ui';
 import { useAuth } from '../auth';
 import type { PlanRow } from './Plans';
@@ -15,10 +16,15 @@ interface VoucherRow {
 }
 
 export function Vouchers() {
-  const { api, can } = useAuth();
+  const { api, can, me } = useAuth();
   const toast = useToast();
   const [filter, setFilter] = useState<'' | 'unused' | 'redeemed' | 'void'>('');
   const list = useAsync(() => api.get<{ vouchers: VoucherRow[] }>(`/v1/vouchers?limit=200${filter ? `&status=${filter}` : ''}`), [filter]);
+  const isAgent = me?.role === 'agent';
+  const wallet = useAsync(
+    () => (isAgent ? api.get<{ balance: number; currency: string }>('/v1/agent/wallet') : Promise.resolve(null)),
+    [isAgent],
+  );
   const [creating, setCreating] = useState(false);
   const [made, setMade] = useState<{ codes: string[]; plan: string } | null>(null);
 
@@ -27,6 +33,7 @@ export function Vouchers() {
       await api.post(`/v1/vouchers/${encodeURIComponent(code)}/void`);
       toast('Voucher cancelled');
       list.reload();
+      wallet.reload();
     } catch (err) {
       toast(errorMessage(err), 'bad');
     }
@@ -38,6 +45,16 @@ export function Vouchers() {
         <h1>Vouchers</h1>
         {can('vouchers:write') ? <Button onClick={() => setCreating(true)}>Create vouchers</Button> : null}
       </div>
+      {isAgent && wallet.data ? (
+        <div className="note note-info" role="status">
+          <span>
+            Wallet balance: <strong>{formatMoney(wallet.data.balance, wallet.data.currency)}</strong>
+          </span>
+          <Link className="text-link" to="/admin/agents">
+            Open my wallet
+          </Link>
+        </div>
+      ) : null}
       <Card>
         <div className="tabs" role="group" aria-label="Filter vouchers">
           {(
@@ -111,6 +128,7 @@ export function Vouchers() {
             if (result) {
               setMade(result);
               list.reload();
+              wallet.reload();
             }
           }}
         />
@@ -121,13 +139,14 @@ export function Vouchers() {
 }
 
 function CreateVouchers({ onClose }: { onClose: (result?: { codes: string[]; plan: string }) => void }) {
-  const { api } = useAuth();
+  const { api, me } = useAuth();
   const plans = useAsync(() => api.get<{ plans: PlanRow[] }>('/v1/plans'), []);
   const [planId, setPlanId] = useState('');
   const [quantity, setQuantity] = useState('10');
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const selected = plans.data?.plans.find((p) => p.id === planId) ?? null;
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -162,6 +181,11 @@ function CreateVouchers({ onClose }: { onClose: (result?: { codes: string[]; pla
               ))}
             </SelectField>
             <TextField label="How many" type="number" min={1} max={500} value={quantity} onChange={(e) => setQuantity(e.target.value)} required />
+            {me?.role === 'agent' && selected?.agentPrice != null && Number(quantity) > 0 ? (
+              <p className="field-hint">
+                This batch costs {formatMoney(selected.agentPrice * Number(quantity), selected.currency)} from your wallet.
+              </p>
+            ) : null}
             <TextField label="Note (optional)" hint="For your own records, for example the agent or event" value={note} onChange={(e) => setNote(e.target.value)} />
             <div className="actions">
               <Button type="submit" loading={busy} disabled={!planId}>

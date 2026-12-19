@@ -1,0 +1,14 @@
+# Managed by deploy/install-platform.sh.
+# Paid time per plan: counts session time since the customer's current plan began
+# (app_radius_windows), so a late login still gets the right Session-Timeout and a live session
+# cannot outlive the plan. When the plan's paid time is used up, logins are rejected.
+sqlcounter billing_session_time {
+	sql_module_instance = sql
+	dialect = "postgresql"
+	counter_name = Billing-Session-Used
+	check_name = Billing-Session-Cap
+	reply_name = Session-Timeout
+	key = User-Name
+	reset = never
+	query = "SELECT COALESCE(SUM(r.acctsessiontime), 0)::bigint FROM radacct r JOIN app_radius_windows w ON w.username = r.username WHERE r.username = '%{${key}}' AND r.acctstarttime >= w.starts_at"
+}

@@ -70,8 +70,42 @@ export function createApi(opts: ApiOptions) {
     }
     return json as T;
   }
+
+  /** For downloads such as a CSV file, where the body is not JSON. */
+  async function requestText(url: string): Promise<string> {
+    const headers: Record<string, string> = { Accept: 'text/csv, text/plain' };
+    const token = opts.getToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    let res: Response;
+    try {
+      res = await (opts.fetchImpl ?? fetch)(url, { method: 'GET', headers });
+    } catch (cause) {
+      throw new ApiError(0, 'network', 'Could not reach the server. Check your connection and try again.', undefined, {
+        method: 'GET',
+        url,
+        cause: cause instanceof Error ? cause.message : String(cause),
+      });
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      if (res.status === 401 && token) opts.onUnauthorized?.();
+      let e: any = null;
+      try {
+        e = text ? JSON.parse(text)?.error : null;
+      } catch {
+        e = null;
+      }
+      throw new ApiError(res.status, e?.code ?? 'error', e?.message ?? `Something went wrong (${res.status})`, undefined, {
+        method: 'GET',
+        url,
+      });
+    }
+    return text;
+  }
+
   return {
     get: <T,>(url: string) => request<T>('GET', url),
+    getText: (url: string) => requestText(url),
     post: <T,>(url: string, body: unknown = {}) => request<T>('POST', url, body),
     put: <T,>(url: string, body: unknown) => request<T>('PUT', url, body),
     patch: <T,>(url: string, body: unknown) => request<T>('PATCH', url, body),

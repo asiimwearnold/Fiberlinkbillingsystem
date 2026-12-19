@@ -13,6 +13,7 @@ export const PERMISSIONS = [
   'customers:write',
   'subscriptions:write',
   'payments:resolve',
+  'payments:record',
   'vouchers:read',
   'vouchers:write',
   'reports:read',
@@ -29,7 +30,7 @@ const ALL = [...PERMISSIONS] as Permission[];
 export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
   owner: ALL,
   manager: ALL.filter((p) => p !== 'staff:manage' && p !== 'apikeys:manage' && p !== 'settings:manage'),
-  support: ['plans:read', 'customers:read', 'customers:write', 'subscriptions:write', 'vouchers:read'],
+  support: ['plans:read', 'customers:read', 'customers:write', 'subscriptions:write', 'payments:record', 'vouchers:read'],
   agent: ['plans:read', 'vouchers:read', 'vouchers:write'],
   viewer: ['reports:read'],
 };
@@ -41,6 +42,7 @@ export const KEY_FORBIDDEN: Permission[] = [
   'settings:manage',
   'routers:manage',
   'payments:resolve',
+  'payments:record',
 ];
 
 export const hashPassword = (pw: string) => bcrypt.hash(pw, 10);

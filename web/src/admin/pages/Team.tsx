@@ -13,9 +13,9 @@ interface StaffRow {
 }
 
 export const ROLE_HELP: Record<string, string> = {
-  manager: 'Runs the business: customers, plans, vouchers, payments and reports. Cannot change the team, keys or payment settings.',
-  support: 'Helps customers: look up customers, give plans, reset passwords.',
-  agent: 'Sells vouchers. Sees only the vouchers they created.',
+  manager: 'Runs the business: customers, plans, vouchers, payments, routers, traffic and reports. Cannot change the team, keys or payment settings.',
+  support: 'Helps customers: look up customers, give plans, reset passwords and record payments taken at the counter.',
+  agent: 'Sells vouchers from their own wallet and sees only their own vouchers, wallet and statement.',
   viewer: 'Read-only totals (money received, customers, plans running). Cannot see any customer details. Good for investors and partners.',
 };
 

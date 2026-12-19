@@ -13,10 +13,21 @@ export interface PlanRow {
   accountRequired: boolean;
   rateLimit: string | null;
   dataCapMb: number | null;
+  throttleRate: string | null;
+  graceMinutes: number;
+  agentPrice: number | null;
   sharedUsers: number;
   maxFreePerCustomer: number | null;
   active: boolean;
 }
+
+const THROTTLE_CHOICES = [
+  ['', 'Stop (no more data)'],
+  ['256k/256k', 'Slow to 256 Kbps'],
+  ['512k/512k', 'Slow to 512 Kbps'],
+  ['1M/1M', 'Slow to 1 Mbps'],
+  ['2M/2M', 'Slow to 2 Mbps'],
+] as const;
 
 const speedToRate = (mbps: string) => (mbps.trim() ? `${Number(mbps)}M/${Number(mbps)}M` : null);
 const rateToSpeed = (rate: string | null) => {
@@ -79,10 +90,21 @@ export function Plans() {
                           {p.price === 0 && p.maxFreePerCustomer ? <div className="muted">Free, {p.maxFreePerCustomer}x per customer</div> : null}
                           {p.accountRequired ? <div className="muted">Subscriber account ID required</div> : null}
                         </td>
-                        <td className="num">{p.price === 0 ? 'Free' : formatMoney(p.price, p.currency)}</td>
-                        <td>{formatDuration(p.durationMinutes)}</td>
+                        <td className="num">
+                          {p.price === 0 ? 'Free' : formatMoney(p.price, p.currency)}
+                          {p.agentPrice != null ? <div className="muted">Agent: {formatMoney(p.agentPrice, p.currency)}</div> : null}
+                        </td>
+                        <td>
+                          {formatDuration(p.durationMinutes)}
+                          {p.graceMinutes > 0 ? <div className="muted">then slow WiFi for {formatDuration(p.graceMinutes)}</div> : null}
+                        </td>
                         <td>{speedLabel(p.rateLimit) ?? 'Full speed'}</td>
-                        <td>{dataLabel(p.dataCapMb)}</td>
+                        <td>
+                          {dataLabel(p.dataCapMb)}
+                          {p.dataCapMb != null && p.throttleRate ? (
+                            <div className="muted">then {speedLabel(p.throttleRate)}</div>
+                          ) : null}
+                        </td>
                         <td>{p.active ? <Badge tone="good">On sale</Badge> : <Badge>Off sale</Badge>}</td>
                         <td className="num">
                           {canWrite ? (
@@ -123,11 +145,14 @@ function PlanForm({ plan, onClose }: { plan: PlanRow | null; onClose: (saved: bo
   const toast = useToast();
   const [name, setName] = useState(plan?.name ?? '');
   const [price, setPrice] = useState(String(plan?.price ?? ''));
+  const [agentPrice, setAgentPrice] = useState(plan?.agentPrice != null ? String(plan.agentPrice) : '');
   const initialDuration = plan ? splitDuration(plan.durationMinutes) : { amount: '1', unit: 'days' as const };
   const [amount, setAmount] = useState(initialDuration.amount);
   const [unit, setUnit] = useState<'minutes' | 'hours' | 'days'>(initialDuration.unit);
   const [speed, setSpeed] = useState(rateToSpeed(plan?.rateLimit ?? null));
   const [dataCap, setDataCap] = useState(plan?.dataCapMb != null ? String(plan.dataCapMb) : '');
+  const [throttle, setThrottle] = useState(plan?.throttleRate ?? '');
+  const [grace, setGrace] = useState(String(plan?.graceMinutes ?? 0));
   const [devices, setDevices] = useState(String(plan?.sharedUsers ?? 1));
   const [freeLimit, setFreeLimit] = useState(plan?.maxFreePerCustomer != null ? String(plan.maxFreePerCustomer) : '1');
   const [busy, setBusy] = useState(false);
@@ -147,6 +172,9 @@ function PlanForm({ plan, onClose }: { plan: PlanRow | null; onClose: (saved: bo
         durationMinutes: Math.round(Number(amount) * mult),
         rateLimit: speedToRate(speed),
         dataCapMb: dataCap.trim() ? Number(dataCap) : null,
+        throttleRate: throttle || null,
+        graceMinutes: Math.max(0, Math.round(Number(grace) || 0)),
+        agentPrice: agentPrice.trim() ? Number(agentPrice) : null,
         sharedUsers: Number(devices) || 1,
         ...(isFree ? { maxFreePerCustomer: freeLimit.trim() ? Number(freeLimit) : null } : {}),
       };
@@ -174,6 +202,15 @@ function PlanForm({ plan, onClose }: { plan: PlanRow | null; onClose: (saved: bo
         ) : null}
         <TextField label="Plan name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Daily 2 Mbps" required />
         <TextField label="Price (UGX)" hint="Enter 0 for a free plan" type="number" min={0} step={1} value={price} onChange={(e) => setPrice(e.target.value)} required />
+        <TextField
+          label="Agent price (UGX)"
+          hint="What an agent pays from their wallet for each voucher. Leave empty for agents to create vouchers without a wallet charge."
+          type="number"
+          min={0}
+          step={1}
+          value={agentPrice}
+          onChange={(e) => setAgentPrice(e.target.value)}
+        />
         <div className="row">
           <TextField label="Lasts" type="number" min={1} value={amount} onChange={(e) => setAmount(e.target.value)} required />
           <SelectField label="Unit" value={unit} onChange={(e) => setUnit(e.target.value as typeof unit)}>
@@ -210,7 +247,36 @@ function PlanForm({ plan, onClose }: { plan: PlanRow | null; onClose: (saved: bo
             : 'Changing the length affects new purchases only. Customers already on this plan keep the time they paid for.'}
         </p>
         <TextField label="Speed (Mbps)" hint="Leave empty for full speed" type="number" min={1} value={speed} onChange={(e) => setSpeed(e.target.value)} />
-        <TextField label="Data limit (MB)" hint="Leave empty for unlimited. The most that can be enforced is 4000 MB." type="number" min={1} max={4000} value={dataCap} onChange={(e) => setDataCap(e.target.value)} />
+        <TextField
+          label="Data limit (MB)"
+          hint="Leave empty for unlimited. Limits above 4000 MB need a slower speed after the limit, because the router cannot count that high on its own."
+          type="number"
+          min={1}
+          value={dataCap}
+          onChange={(e) => setDataCap(e.target.value)}
+        />
+        <SelectField
+          label="After data runs out"
+          hint="Only used when a data limit is set. Customers keep slow WiFi instead of being cut off."
+          value={throttle}
+          onChange={(e) => setThrottle(e.target.value)}
+        >
+          {THROTTLE_CHOICES.map(([value, text]) => (
+            <option key={value} value={value}>
+              {text}
+            </option>
+          ))}
+          {throttle && !THROTTLE_CHOICES.some(([value]) => value === throttle) ? <option value={throttle}>{speedLabel(throttle) ?? throttle}</option> : null}
+        </SelectField>
+        <TextField
+          label="Grace after the plan ends (minutes)"
+          hint="0 cuts the customer off when the plan ends. Up to 7 days (10080): they keep slow WiFi until they buy again."
+          type="number"
+          min={0}
+          max={10080}
+          value={grace}
+          onChange={(e) => setGrace(e.target.value)}
+        />
         <TextField
           label="Devices at the same time"
           hint="Changing these limits applies when a customer next logs in."

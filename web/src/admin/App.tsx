@@ -4,6 +4,7 @@ import { Link, navigate, useRoute } from '../shared/router';
 import { Button, Card, Modal, TextField, ToastProvider, useToast } from '../shared/ui';
 import { AuthProvider, useAuth } from './auth';
 import { Login } from './Login';
+import { Agents } from './pages/Agents';
 import { ApiKeys } from './pages/ApiKeys';
 import { Audit } from './pages/Audit';
 import { Customers } from './pages/Customers';
@@ -11,6 +12,7 @@ import { Overview } from './pages/Overview';
 import { Payments } from './pages/Payments';
 import { Plans } from './pages/Plans';
 import { Poster } from './pages/Poster';
+import { Reports } from './pages/Reports';
 import { Routers } from './pages/Routers';
 import { ServiceRequests } from './pages/ServiceRequests';
 import { Settings } from './pages/Settings';
@@ -22,6 +24,7 @@ const BASE = '/admin';
 
 const NAV: Array<{ path: string; label: string; permission: string; page: () => ReactElement }> = [
   { path: '/', label: 'Overview', permission: 'reports:read', page: Overview },
+  { path: '/reports', label: 'Reports', permission: 'reports:read', page: Reports },
   { path: '/customers', label: 'Customers', permission: 'customers:read', page: Customers },
   { path: '/requests', label: 'Install requests', permission: 'customers:read', page: ServiceRequests },
   { path: '/traffic', label: 'Traffic', permission: 'traffic:read', page: Traffic },
@@ -29,6 +32,7 @@ const NAV: Array<{ path: string; label: string; permission: string; page: () => 
   { path: '/poster', label: 'Hotspot QR', permission: 'plans:read', page: Poster },
   { path: '/plans', label: 'Plans', permission: 'plans:read', page: Plans },
   { path: '/vouchers', label: 'Vouchers', permission: 'vouchers:read', page: Vouchers },
+  { path: '/agents', label: 'Agents & wallets', permission: 'vouchers:read', page: Agents },
   { path: '/payments', label: 'Payments', permission: 'customers:read', page: Payments },
   { path: '/team', label: 'Team', permission: 'staff:manage', page: Team },
   { path: '/api-keys', label: 'API keys', permission: 'apikeys:manage', page: ApiKeys },

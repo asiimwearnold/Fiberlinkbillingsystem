@@ -15,6 +15,8 @@ Multi-tenant billing core for WiFi hotspot operators, as described in the bluepr
 
 **Not built yet:** Airtel Money (the official developer portal requires sign-in to access its API collection; payment endpoints are not guessed), translations (English only for now), and the PHPNuxBill importer (it needs a real export from your pilot to be written correctly).
 
+**Deferred to version 2:** OpenWrt + CoovaChilli/openNDS support for non-MikroTik routers. Version 1 and the pilot target MikroTik RouterOS only. Version 2 would add standard WISPr bandwidth attributes (`WISPr-Bandwidth-Max-Down`/`-Up`) so speed limits and fair-use throttling work on those NAS devices; authentication, accounting, expiry, `Session-Timeout` and Disconnect already use standard RADIUS.
+
 The dashboard is a small React app (Vite), not Next.js as first suggested. Both screens sit behind a login or a phone check and need no search-engine visibility, and a static build lets the API serve them itself: one service, no cross-site settings, nothing extra to deploy. The screens can be moved into Next.js later if you want server rendering.
 
 ## What was tested
@@ -22,6 +24,13 @@ The dashboard is a small React app (Vite), not Next.js as first suggested. Both 
 `npm test` runs the backend suite, and `npm run test:web` runs the dashboard and portal suite. They use PGlite (in-memory PostgreSQL), with MTN and SMS replaced by fakes. Portal tests cover account-free guest checkout, payment-linked voucher SMS and single redemption, subscriber-ID purchases, and 30/90/365-day plan presets, alongside existing login, roles, vouchers, RADIUS, and payment cases.
 
 **Not tested:** the screens in a real browser (the tests use a simulated one, so layout, fonts and the strict security policy have not been seen), the production database connection (`pg`) against a live PostgreSQL server, the install script, the FreeRADIUS configuration, the real MTN and Africa's Talking services, and any MikroTik. Treat the first deployment as a pilot. The install script checks the FreeRADIUS config before starting it and stops with a clear message if anything is wrong.
+
+## Pilot runbook
+
+See **[PILOT.md](PILOT.md)** for the practical pilot map: required hardware (server, MikroTik,
+phones), the two pilot topologies (VPS + WireGuard or a local LAN lab), network ports, server
+install, WireGuard/MikroTik/dashboard steps, an acceptance checklist for every feature, a
+`radclient` dry run without a router, and troubleshooting.
 
 ## Install on a server (Ubuntu 24.04)
 
@@ -121,6 +130,8 @@ curl -X PUT https://YOUR-DOMAIN/v1/settings/payments/mtn_momo -H "authorization:
 | `POST /portal/:slug/account-purchase` `{planId, accountId, phone, provider}` | Start a 30-day-or-longer purchase for a subscriber account; `phone` receives the payment prompt |
 | `GET /portal/:slug/account-payments/:id` | Public status for a subscriber-account purchase |
 | `POST /portal/:slug/redeem` `{code}` | Redeem a voucher |
+| `GET /portal/:slug/me/payments` | The signed-in customer's paid payments with receipt numbers (20 most recent) |
+| `GET /portal/:slug/me/usage` | The signed-in customer's data used on the current plan and open session (FreeRADIUS accounting) |
 
 Customer profile and signed-in purchase endpoints require `Authorization: Bearer <token>`; guest and subscriber-account checkout plus their payment-status endpoints are public. The public payment-status responses never return voucher codes. The dashboard and customer portal are served by the API on the same origin, so their browser requests do not require CORS.
 
@@ -135,7 +146,8 @@ Things to know before connecting a router:
 - FreeRADIUS must run in UTC, because expiry times are written in UTC.
 - On the router, set the hotspot profile's `radius-default-domain` to `<slug>.wifi` so customers can enter just their phone number or voucher code as the username. For a guest voucher, they also enter that same voucher code as the password. Verify this on RouterOS 7 during the pilot.
 - Use FreeRADIUS's default behaviour for expired users (reject). Do not use a config that accepts expired users into an "Expired" pool for hotspot access.
-- Data caps use the custom attribute `Billing-Data-Cap` (this replaces `Max-Data` in the blueprint's section 5) and a counter that counts only usage since the current plan began. Caps are limited to 4,000 MB because the router's limit field is 32-bit. The counter lives in `deploy/freeradius/billing-counters`.
+- Data caps use the custom attribute `Billing-Data-Cap` (this replaces `Max-Data` in the blueprint's section 5) and a counter that counts only usage since the current plan began. The counter lives in `deploy/freeradius/billing-counters`. The router's limit field is 32-bit (about 4,000 MB); plans above that, and any plan with a slower speed after its cap, are counted by the app (`enforceDataCaps`) and never write `Billing-Data-Cap`.
+- Paid time uses `Billing-Session-Cap` and the `billing-session-counter` module (`deploy/freeradius/billing-session-counter`), which makes FreeRADIUS send `Session-Timeout` for the time left and reject logins after it. Grace-window rows have no session or data cap.
 - The install script's FreeRADIUS site rejects expired accounts (unlike the first bundle's site, which was copied from PHPNuxBill's wiki).
 
 ## Project layout
@@ -157,7 +169,7 @@ test/              Automated tests
 |---|---|
 | owner | Everything, including team, API keys and payment settings |
 | manager | Everything except team, API keys and payment settings (managers can manage routers, see traffic and resolve payments held for review) |
-| support | Customers, giving plans, reading plans and vouchers |
+| support | Customers, giving plans, reading plans and vouchers, recording payments taken at the counter |
 | agent | Selling vouchers (sees only their own) |
 | viewer | Totals report only, no customer details (the investor view) |
 
@@ -171,6 +183,32 @@ Customers on longer paid plans get one SMS shortly before the plan ends, with a 
 - **Limits:** a failing text is retried 3 times, then left for a person (an activity-log entry is written). At most 500 reminders per operator per 24 hours.
 - **How it runs:** inside the same maintenance job as expiry and payment checks (every minute on your server, every 5 minutes on the Netlify preview). The renewal link needs `PUBLIC_BASE_URL`; without it the text is sent without a link.
 - **SMS on the Netlify preview:** with `SMS_PROVIDER=console` texts are only printed to the function log.
+
+## Batch 7 (December 2026): agent wallets and voucher pricing
+
+- **Agents as resellers.** Plans have an optional **Agent price (UGX)**: what an agent pays from their wallet for each voucher. Leave it empty and agents create vouchers exactly as before (no wallet charge). An agent price cannot be above the plan price, and clearing it turns wallet charging off.
+- **Wallet top-ups.** The new **Agents & wallets** page (owner, manager, support) lists agents with their wallet balance and vouchers issued. **Top up** records money the agent paid you (positive amount) or a correction (negative), written to an append-only ledger (`agent_wallet_entries`) and the activity log (`agent.wallet.adjust`). Agents see their own wallet and statement on the same page (**My wallet**).
+- **Batches charged to the wallet.** When an agent creates a voucher batch on a plan with an agent price, `agent price × quantity` is taken from the wallet in the same transaction; without enough balance the request is refused (`insufficient_balance`) and nothing is created. The batch stores its `unit_cost`. Cancelling an unused voucher from such a batch refunds its cost to the wallet.
+- **Statement.** Each wallet shows the balance, vouchers issued and used, value used at plan price, total topped up and spent, and the full ledger. The Vouchers page shows an agent's wallet balance and the cost of the batch they are about to create.
+- **API:** `GET /v1/agents` and `GET /v1/agents/:id/wallet` (`customers:read`), `POST /v1/agents/:id/wallet` (`payments:record`), and `GET /v1/agent/wallet` for agents (`vouchers:write`). Migration `011_agent_wallets.sql`.
+- **Not in this batch:** customer add-on top-ups and a customer wallet, discount/promo codes, fiber postpaid invoices, and Airtel Money — each still needs a product or credentials decision.
+
+## Batch 6 (December 2026): session cut-off, grace WiFi and fair-use throttling
+
+- **Session-Timeout from paid time (no router change needed).** When a plan is active, `radcheck` gets `Billing-Session-Cap` (the plan's paid seconds). FreeRADIUS's new `billing-session-counter` (installed by the installer as `mods-enabled/billing-session-counter`) counts accounting time since the plan started (`app_radius_windows`) and sends `Session-Timeout` with what is left, rejecting once it is used up. A session therefore cannot outlive the plan, even after a late login. Run `sudo deploy/install-platform.sh update` on an existing server to install the new counter and dictionary entries.
+- **Grace period (slow WiFi after the plan ends).** Set **Grace after the plan ends (minutes)** on a plan (0–10080, default 0). When the plan ends and no other plan is queued, the subscription becomes `grace` with `grace_until`; RADIUS keeps working at 256 Kbps (`256k/256k`) with no data or time cap until then, and access is removed afterwards. Buying a new plan (paid, voucher, free or given by staff) ends grace at once. A queued plan starts instead of grace. The portal says “Your plan ended … Slow WiFi stays on until …”, and the customer page in the dashboard shows the grace badge and end time.
+- **Fair-use throttling after a data cap.** Plans now have **After data runs out**: stop (today's behaviour) or slow to 256 Kbps, 512 Kbps, 1 Mbps or 2 Mbps. Data limits can be any size up to 1 TB (`data_cap_mb`), but limits above 4000 MB need a slow speed, because the router's own counter is 32-bit. Plans with a slow speed are counted by the app instead (`enforceDataCaps`, run with the maintenance job every minute): `Billing-Data-Cap` is not written to `radcheck`; when usage since the plan started reaches the limit, `Mikrotik-Rate-Limit` is rewritten, `data_cap_applied_at` is recorded, and an activity-log entry `subscription.throttled` is written. A new plan period starts a fresh allowance.
+- **Instant disconnect / speed change with RADIUS CoA (off by default).** Set `RADIUS_COA_ENABLED=true` (optional `RADIUS_COA_PORT`, default 3799; `RADIUS_COA_TIMEOUT_MS`, default 1500) to let the server send RFC 5176 Disconnect-Request and CoA-Request packets to routers using each router's FreeRADIUS `nas` secret. With CoA on: cancelling a plan, resetting a hotspot password, expiry/grace ending and queued-plan promotion cut live sessions immediately; moving into grace or hitting a data cap sends a CoA rate change; the dashboard has **Disconnect WiFi now** on the customer page (`POST /v1/customers/:id/disconnect`, `customers:write`) and writes `customer.disconnect` to the activity log. CoA is best effort: if a router does not answer, RADIUS rows are already correct for the next login. It has only been tested against a mock router so far — try it on one router during the pilot.
+- **Migration `010_grace_and_fup.sql`** adds `plans.grace_minutes`, `plans.throttle_rate`, `subscriptions.grace_until`, `subscriptions.data_cap_applied_at`, the `grace` subscription status, and raises the data-cap maximum.
+
+## Batch 5 (December 2026): cash payments, receipts, usage and reports
+
+- **Record a payment taken at the counter.** Open a customer and use **Record a payment**: choose the paid plan, **Cash** or **Other (manual)**, and an optional note. The plan starts (or queues behind the current one) straight away, the payment is marked paid, and an activity-log entry is written. Owners, managers and support have the new `payments:record` permission; agents, viewers and API keys do not. The amount recorded is always the plan price, so receipts and totals agree with the price list. A free plan cannot be recorded as a payment.
+- **Receipts.** Every payment that succeeds gets a receipt number per operator (`R-000001`, `R-000002`, …; migration `009_manual_payments.sql` also numbers earlier payments). **Payments → Receipt** opens a printable receipt; a cash or manual payment also texts the customer `payment received … Receipt R-00000X.` (set `notify: false` on the API to skip the text).
+- **Customer payment history.** Signed-in customers see their recent paid plans with receipt numbers on the portal page. New endpoints: `GET /portal/:slug/me/payments` and `POST /v1/payments` (`payments:record`).
+- **Usage.** A customer's **Usage** card in the dashboard and **Your usage** in the portal show data used since the current plan started, the plan's limit, the open session (IP and device when the router reports them) and the last report, read from FreeRADIUS accounting. On a server without accounting it says so instead of failing. New endpoints: `GET /v1/customers/:id/usage` (`customers:read`) and `GET /portal/:slug/me/usage`.
+- **Reports page.** A new **Reports** page (owner, manager, investor) shows money received by plan and by payment method for the last 7, 30 or 90 days, plus a **Download CSV** of payments (`GET /v1/reports/payments.csv`, 5000 rows, dates in East Africa Time). The CSV contains customer phone numbers, so it needs `customers:read`; the read-only investor sees the totals but not the download. New endpoints: `GET /v1/reports/revenue-by-plan` and `GET /v1/reports/revenue-by-method` (`reports:read`).
+- **Payments list** now shows the payment method, receipt number and who recorded it, and the Overview money card says “All payment methods”.
 
 ## Review fixes (December 2026)
 
